@@ -1,0 +1,207 @@
+# droidloom-input-kit
+
+> **WARNING: early alpha experiment. Use at your own risk.**
+>
+> - This is an **early alpha / beta** project. It is **not tested** on other machines,
+>   distributions or Droidloom versions.
+> - It is **not official**, and it is **not affiliated with or endorsed by Droidloom or
+>   Mojang**. "Droidloom" and "Minecraft" belong to their owners.
+> - This is a **community experiment**. It changes **Droidloom system components**: the
+>   Android input engine (`inputflinger`) and the Android framework (`services.jar`).
+> - It can **break your desktop session or your Android session**. A bad build can stop the
+>   Droidloom window from starting, and you may need a terminal (or a TTY) to recover.
+> - **Keep a rollback.** The installer saves the previous package versions and tells you the
+>   exact command to go back. Do not skip that step.
+> - There is **no warranty** of any kind. See [LICENCE](#licence).
+
+This kit makes a mouse and a keyboard behave normally in Android apps on
+[Droidloom](https://github.com/denialwm/droidloom), including Minecraft Bedrock:
+
+- **Mouse-look** — the camera turns when you move the mouse, with no button held.
+- **Hidden cursor** — the arrow is hidden while the app holds the pointer, and comes back
+  when you leave the game.
+- **Clicks** — left, right and middle click, and the wheel, reach the app. The pause menu
+  responds to clicks.
+- **F11 fullscreen** — the focused window fills the screen and comes back.
+- **Less stutter** — relative motion is merged into one event per frame instead of one
+  event per mouse sample.
+- **Keyboard** — keys arrive as real key events, together with the mouse.
+
+It adds **no game files**, no APKs and no proprietary content. It does not check what
+program you run: it only patches Droidloom's input path.
+
+## What it changes
+
+Two parts must change, because Android drops normal mouse and keyboard input for a
+touch-first system:
+
+1. **Host (Rust, `droidloom-wayland`)** — sends pointer capture, relative motion, absolute
+   hover, buttons, the wheel, keys and fullscreen to the compositor; hides and restores the
+   cursor. It also carries the pointer-capture protocol changes in
+   `droidloom-input-protocol` and `droidloom-denial-protocol`.
+2. **Guest (Android)** — `inputflinger` routes the new transaction code
+   (`0x00444c06`) to the Droidloom input service, and the framework gains
+   `DroidloomPointerCapture`, so an app can ask for a locked pointer.
+
+The kit is one unified diff: `patches/droidloom-input.patch`.
+
+## Requirements
+
+- **Linux, Arch-based preferred** (Arch, Manjaro, EndeavourOS). The installer needs
+  `pacman`. Debian, Fedora and others are **not supported yet** and fail with a clear
+  message.
+- A **Droidloom source checkout**. The installer looks for one in `~/droidloom`,
+  `~/src/droidloom`, `~/git/droidloom`, `~/dev/droidloom`, `~/Code/droidloom`,
+  `~/Projects/droidloom`, `/opt/droidloom`, `/usr/src/droidloom`, and then searches your
+  home folder. You can also pass `--src DIR`, or use `--clone` to clone Droidloom to
+  `~/droidloom`.
+- `git`, `cargo` and `rustc` (rustup is the easy way), `python3`, `sudo`.
+- **About 20 GB of free disk** for the Android build, on the disk that holds the checkout.
+- A GPU that Droidloom already works with. **NVIDIA**: this was tested on an RTX 3050
+  through Droidloom's GPU forwarding (the cell renders on the host GPU). **Other GPUs**:
+  Droidloom supports several, but this kit was only tested on the NVIDIA path.
+- The build downloads Android source from public mirrors. A slow or flaky mirror makes the
+  build slower; the installer retries on network errors.
+
+**Tested against:** Droidloom `0.1.0-71`, source commit
+`708779dbbbc729502261c829978820ca839e6c52`. The installer refuses a different commit
+unless you pass `--allow-other-commit`.
+
+## Install
+
+One command:
+
+```bash
+git clone https://github.com/<your-name>/droidloom-input-kit.git
+cd droidloom-input-kit
+./install.sh
+```
+
+The installer:
+
+1. checks the distribution, the tools and the free disk;
+2. finds the Droidloom checkout (or offers to clone it);
+3. checks the commit and that the patch applies;
+4. saves the installed package versions for the rollback;
+5. applies the patch, bumps the package release number;
+6. builds the packages (about 20 GB, several minutes to an hour depending on the machine);
+7. installs them with `pacman -U` and restarts the Droidloom service.
+
+Steps you can also run by hand:
+
+```bash
+./install.sh --check                     # change nothing, only check
+./install.sh --src ~/my/droidloom        # use this checkout
+./install.sh --clone                     # clone Droidloom to ~/droidloom
+./install.sh --rebuild                   # build again, patch already applied
+./install.sh --yes                       # no question before installing
+```
+
+Follow the build log:
+
+```bash
+tail -f ~/.local/state/droidloom-input-kit/build.log
+```
+
+### Graphical window (optional)
+
+```bash
+python3 gui.py
+```
+
+Buttons: **Install**, **Rebuild**, **Uninstall**, **Check only**. The box shows the build
+log. The password prompt for `pacman` needs a terminal, so the buttons open the installer
+in your terminal emulator. The command line works without the window.
+
+## Check that it worked
+
+1. Start an Android app in the Droidloom window.
+2. Move the mouse. The camera turns without a button. The cursor is hidden.
+3. Left click works. Right click works. The wheel changes the slot.
+4. Open a menu and click its buttons. They react.
+5. Press `F11`. The window goes fullscreen; press it again to return.
+6. `Alt-Tab` away and back. The mouse works and no button sticks.
+7. Use the movement keys and the keyboard while you move the mouse.
+
+Package check:
+
+```bash
+pacman -Q droidloom-image droidloom-runtime
+```
+
+Both must show the new release number that the installer printed.
+
+## Roll back
+
+The installer saves the previous versions in
+`~/.local/state/droidloom-input-kit/state.env`.
+
+```bash
+./install.sh --undo
+```
+
+That runs `pacman -U` with the cached packages of the previous version and restarts the
+service. If the cache no longer has them, the installer says which file is missing; install
+that version from your own copy, or rebuild without the patch.
+
+By hand:
+
+```bash
+sudo pacman -U /var/cache/pacman/pkg/droidloom-image-<old>-x86_64.pkg.tar.zst \
+              /var/cache/pacman/pkg/droidloom-runtime-<old>-x86_64.pkg.tar.zst
+systemctl --user restart droidloom.service
+```
+
+To remove the source changes only:
+
+```bash
+./install.sh --revert-patch
+```
+
+## Troubleshooting
+
+These are problems this work hit; they may hit you too.
+
+- **"the patch does not apply"** — the checkout is at another commit, or the patch is
+  already applied. Check `git -C <checkout> rev-parse --short HEAD`; it must be `708779d`.
+  Use a clean checkout at that commit, or `--rebuild` if the patch is already in.
+- **The patch fails on `0004-droidloom-native-input.patch` or
+  `0013-droidloom-pointer-capture.patch`** — those two Android patches are where the input
+  path lives. An old or edited version of them in your tree will conflict. Revert your tree
+  to the pinned commit first.
+- **Clicks and keys stop working after a build** — check the host log first:
+  `journalctl --user -u droidloom.service -b`. A rejected key code resets the input state
+  inside the guest, and then everything stops. The kit does not send synthetic keys, so
+  this should not happen; if it does, restart the service and report it.
+- **The mouse works, but no cursor appears after leaving the game** — the cursor is
+  restored by the host. Focus another window once; if the arrow is still missing, restart
+  `droidloom.service`.
+- **A fullscreen change leaves a black border** — press `F11` twice. This is the
+  compositor's window decoration, not the app.
+- **The build stops with "early EOF", "unable to access" or "connection reset"** — a mirror
+  failed in transit. The installer retries up to 20 times with a 2 minute wait; you can also
+  rerun `./install.sh --rebuild`.
+- **The build stops with "no space left on device"** — the Android build needs about 20 GB.
+  Free space on the checkout disk and run `./install.sh --rebuild`.
+- **`screencap` or screenshots hang** — not caused by this kit; screen capture is unreliable
+  while the Android session is idle.
+- **You cannot log in to the desktop after a bad install** — switch to a TTY
+  (`Ctrl-Alt-F2`), log in, and run `./install.sh --undo`.
+
+## Contributing
+
+Issues and pull requests are welcome. Please include:
+
+- your distribution and version, GPU and driver;
+- the Droidloom commit (`git -C <checkout> rev-parse --short HEAD`);
+- `pacman -Q droidloom-image droidloom-runtime`;
+- the build log tail (`~/.local/state/droidloom-input-kit/build.log`);
+- the host log: `journalctl --user -u droidloom.service -b --no-pager`.
+
+Keep changes small and keep the patch applicable to the pinned commit. Say which commit and
+Droidloom release you tested.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). This project ships only its own patch, scripts and text. It
+contains no Droidloom source, no Android source, no game files and no fonts.

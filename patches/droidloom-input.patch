@@ -1,0 +1,4236 @@
+diff --git a/Android.bp b/Android.bp
+index 3df7edc..cf0699c 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -422,6 +422,7 @@ rust_library {
+     edition: "2021",
+     vendor_available: true,
+     rustlibs: [
++        "libdroidloom_input_protocol",
+         "libdroidloom_transport",
+         "libthiserror",
+     ],
+diff --git a/Cargo.lock b/Cargo.lock
+index d43cf5c..a2b23e1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -610,6 +610,7 @@ dependencies = [
+ name = "droidloom-denial-protocol"
+ version = "0.1.0"
+ dependencies = [
++ "droidloom-input-protocol",
+  "droidloom-transport",
+  "thiserror",
+ ]
+@@ -942,6 +943,7 @@ dependencies = [
+  "thiserror",
+  "url",
+  "wayland-client",
++ "wayland-cursor",
+  "wayland-protocols",
+  "wayland-protocols-wlr",
+  "wayland-scanner",
+diff --git a/android/framework/0013-droidloom-pointer-capture.patch b/android/framework/0013-droidloom-pointer-capture.patch
+new file mode 100644
+index 0000000..e793066
+--- /dev/null
++++ b/android/framework/0013-droidloom-pointer-capture.patch
+@@ -0,0 +1,36 @@
++From: Droidloom <droidloom@localhost>
++Subject: [PATCH] input: forward an app's pointer capture to the Droidloom compositor
++
++Droidloom's synthetic mouse is produced by the Wayland compositor and injected
++by InputFlinger, so InputReader never sees it and the platform's own capture
++state cannot move it into relative mode. A game that captures the pointer for
++camera control therefore keeps receiving absolute hover samples.
++
++Forward the request with the calling uid, which names the app, so the native
++input bridge can match it to the task it routes input to and tell the
++compositor to lock its cursor and send motion deltas. Only relative capture
++changes host pointer behaviour: absolute capture keeps delivering absolute
++positions, which is what that mode means for this mouse. Android's own
++mNative.requestPointerCapture still runs, so dispatch-side capture state and
++event delivery are unchanged. No request, task or package is special-cased.
++
++--- a/services/core/java/com/android/server/input/InputManagerService.java
+++++ b/services/core/java/com/android/server/input/InputManagerService.java
++@@ -1441,6 +1441,17 @@ public class InputManagerService extends IInputManager.Stub
++             throw new IllegalArgumentException("Invalid pointer capture mode " + mode);
++         }
++ 
+++        // Droidloom's synthetic mouse lives in the compositor, not in
+++        // InputReader, so a platform request cannot move it into capture mode.
+++        // The calling uid names the app; the native input bridge forwards the
+++        // task it routes that uid to. Only relative capture asks the host for
+++        // motion deltas in place of a visible cursor.
+++        android.util.Slog.d("DroidloomPointerCapture", "request uid="
+++                + android.os.Binder.getCallingUid() + " mode=" + mode);
+++        com.android.server.wm.DroidloomPointerCapture.requested(
+++                android.os.Binder.getCallingUid(),
+++                mode == View.POINTER_CAPTURE_MODE_RELATIVE);
+++
++         mNative.requestPointerCapture(inputChannelToken, mode);
++     }
++ 
+diff --git a/android/framework/droidloom-window-policy/java/com/android/server/policy/DroidloomHostChannels.java b/android/framework/droidloom-window-policy/java/com/android/server/policy/DroidloomHostChannels.java
+index 1c95aa8..b8c3cf9 100644
+--- a/android/framework/droidloom-window-policy/java/com/android/server/policy/DroidloomHostChannels.java
++++ b/android/framework/droidloom-window-policy/java/com/android/server/policy/DroidloomHostChannels.java
+@@ -22,7 +22,7 @@ import java.io.IOException;
+ /** Framework startup/power hooks and authenticated socket delegation; never relays payloads. */
+ final class DroidloomHostChannels {
+     static final String BUILD_ABI = "DROIDLOOM_HOST_CHANNELS_ABI=1;";
+-    static final String NATIVE_ABI = "DROIDLOOM_NATIVE_INPUT_ABI=2;";
++    static final String NATIVE_ABI = "DROIDLOOM_NATIVE_INPUT_ABI=3;";
+     private static final String POWER_TOKEN = "com.android.droidloom.input.PowerCallback";
+ 
+     static void start(Context context, Handler policyHandler) {
+@@ -53,7 +53,7 @@ final class DroidloomHostChannels {
+             IBinder input = ServiceManager.getService("inputflinger");
+             if (input == null) throw new IllegalStateException("InputFlinger unavailable");
+             request.writeInterfaceToken("android.os.IInputFlinger");
+-            request.writeInt(2);
++            request.writeInt(3);
+             request.writeStrongBinder(power);
+             if (!input.transact(0x00444c03, request, reply, 0)) throw new IOException("Native input setup unsupported");
+             reply.readException();
+diff --git a/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomInputNative.java b/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomInputNative.java
+index 9956b57..8bad162 100644
+--- a/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomInputNative.java
++++ b/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomInputNative.java
+@@ -10,17 +10,41 @@ import android.util.Slog;
+ 
+ /** In-process native Binder adapter for infrequent WMS route publication. */
+ final class DroidloomInputNative {
+-    static final String BUILD_ABI = "DROIDLOOM_NATIVE_INPUT_ABI=2;";
++    static final String BUILD_ABI = "DROIDLOOM_NATIVE_INPUT_ABI=3;";
+     private static IBinder sInput;
+ 
+-    static boolean publish(int task, long incarnation, int display, Rect bounds, IBinder token) {
+-        return update(0x00444c04, task, incarnation, display, bounds, token);
++    static boolean publish(int task, long incarnation, int display, Rect bounds, IBinder token,
++            int uid) {
++        return update(0x00444c04, task, incarnation, display, bounds, token, uid);
+     }
+     static boolean retire(int task, long incarnation) {
+-        return update(0x00444c05, task, incarnation, 0, null, null);
++        return update(0x00444c05, task, incarnation, 0, null, null, -1);
++    }
++    /** An app in {@code uid} asked for or released pointer capture. */
++    static boolean capture(int uid, boolean enabled) {
++        if (sInput == null) sInput = ServiceManager.getService("inputflinger");
++        if (sInput == null) return false;
++        Parcel data = Parcel.obtain();
++        Parcel reply = Parcel.obtain();
++        try {
++            data.writeInterfaceToken("android.os.IInputFlinger");
++            data.writeInt(3);
++            data.writeInt(uid);
++            data.writeInt(enabled ? 1 : 0);
++            if (!sInput.transact(0x00444c06, data, reply, 0)) {
++                Slog.w("DroidloomTasks", BUILD_ABI + " pointer capture transact rejected");
++                return false;
++            }
++            reply.readException();
++            return reply.readBoolean();
++        } catch (RemoteException | RuntimeException error) {
++            sInput = null;
++            Slog.w("DroidloomTasks", BUILD_ABI + " pointer capture failed", error);
++            return false;
++        } finally { reply.recycle(); data.recycle(); }
+     }
+     private static boolean update(int code, int task, long incarnation, int display,
+-            Rect bounds, IBinder token) {
++            Rect bounds, IBinder token, int uid) {
+         // Called only on the task worker, outside WMS's lock. The native
+         // InputManager Binder lives in this same system_server process.
+         if (sInput == null) sInput = ServiceManager.getService("inputflinger");
+@@ -29,13 +53,14 @@ final class DroidloomInputNative {
+         Parcel reply = Parcel.obtain();
+         try {
+             data.writeInterfaceToken("android.os.IInputFlinger");
+-            data.writeInt(1);
++            data.writeInt(3);
+             data.writeInt(task);
+             data.writeLong(incarnation);
+             if (bounds != null) {
+                 data.writeInt(display);
+                 data.writeInt(bounds.left);
+                 data.writeInt(bounds.top);
++                data.writeInt(uid);
+                 data.writeStrongBinder(token);
+             }
+             if (!sInput.transact(code, data, reply, 0)) return false;
+diff --git a/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomPointerCapture.java b/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomPointerCapture.java
+new file mode 100644
+index 0000000..c8b66c9
+--- /dev/null
++++ b/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomPointerCapture.java
+@@ -0,0 +1,21 @@
++/* Copyright 2026 Droidloom. SPDX-License-Identifier: GPL-3.0-or-later */
++package com.android.server.wm;
++
++/**
++ * Framework entry point for an app's pointer-capture request.
++ *
++ * <p>A synthetic mouse lives in the Wayland compositor, not in InputReader, so
++ * the platform's own capture state cannot move it into relative mode. The app's
++ * request is forwarded with its uid; the native input bridge matches that uid
++ * to the task it routes input to and tells the compositor to lock its cursor
++ * and send motion deltas. Nothing here changes how Android dispatches the
++ * app's own events.
++ */
++public final class DroidloomPointerCapture {
++    /** Called from {@code InputManagerService.requestPointerCapture}. */
++    public static void requested(int uid, boolean enabled) {
++        DroidloomInputNative.capture(uid, enabled);
++    }
++
++    private DroidloomPointerCapture() {}
++}
+diff --git a/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomTaskBackend.java b/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomTaskBackend.java
+index 6d0698f..0d20367 100644
+--- a/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomTaskBackend.java
++++ b/android/framework/droidloom-window-policy/java/com/android/server/wm/DroidloomTaskBackend.java
+@@ -72,6 +72,9 @@ final class DroidloomTaskBackend {
+     private static final class Snapshot {
+         final Task token;
+         final int id, user, display, parent;
++        // The app's uid: pointer capture is requested by uid, because that is
++        // all InputManagerService can name when an app asks for it.
++        final int uid;
+         final long incarnation;
+         final String owner;
+         final boolean ready, focused, hostFocused, keepScreenOn, fullscreen;
+@@ -83,6 +86,8 @@ final class DroidloomTaskBackend {
+             display = task.getDisplayId(); this.incarnation = incarnation;
+             owner = task.realActivity == null ? null : task.realActivity.getPackageName();
+             ActivityRecord top = task.getTopNonFinishingActivity();
++            uid = top == null || top.info.applicationInfo == null ? -1
++                    : top.info.applicationInfo.uid;
+             bounds = new Rect(task.getBounds());
+             inputToken = top == null || top.isNoDisplay() || bounds.isEmpty() ? null
+                     : top.getInputApplicationHandle(false).token;
+@@ -117,7 +122,7 @@ final class DroidloomTaskBackend {
+         }
+         boolean publishInput() {
+             return inputToken != null && DroidloomInputNative.publish(
+-                    id, incarnation, display, bounds, inputToken);
++                    id, incarnation, display, bounds, inputToken, uid);
+         }
+     }
+ 
+diff --git a/android/framework/droidloom-window-policy/jni/DroidloomInput.cpp b/android/framework/droidloom-window-policy/jni/DroidloomInput.cpp
+index 245b41a..9ca4ede 100644
+--- a/android/framework/droidloom-window-policy/jni/DroidloomInput.cpp
++++ b/android/framework/droidloom-window-policy/jni/DroidloomInput.cpp
+@@ -51,17 +51,36 @@ struct DroidloomInputEvent {
+     uint64_t downTime, eventTime, serial;
+     DroidloomInputPointer pointers[32];
+     float verticalScroll, horizontalScroll;
++    // Native mouse: Android button bits held, the button that changed, and the
++    // captured motion the app reads as AXIS_RELATIVE_X/Y.
++    int32_t buttons, actionButton, relative;
++    float relativeX, relativeY;
+ };
+-static_assert(sizeof(DroidloomInputEvent) == 584);
++static_assert(sizeof(DroidloomInputEvent) == 608);
+ static_assert(offsetof(DroidloomInputEvent, downTime) == 40);
++// `InputDevice.SOURCE_MOUSE_RELATIVE` is `0x00020000 | SOURCE_CLASS_TRACKBALL`.
++// The value must match exactly: `ViewRootImpl` sends only an event that
++// `isFromSource(SOURCE_MOUSE_RELATIVE)` to the app's captured-pointer handler,
++// and every other source is dispatched as an ordinary mouse at a position.
++static constexpr int32_t kSourceMouseRelative = 0x00020000 | 0x00000004;
++static_assert(kSourceMouseRelative == (0x00020000 | 0x00000004));
++// Relative axes of a captured pointer (API 26). The pinned input headers
++// define them; the fallback keeps the adapter compiling against older bases.
++#ifndef AMOTION_EVENT_AXIS_RELATIVE_X
++#define AMOTION_EVENT_AXIS_RELATIVE_X 0x0000001b
++#define AMOTION_EVENT_AXIS_RELATIVE_Y 0x0000001c
++#endif
+ extern "C" void* droidloom_input_create(uintptr_t,
+         bool (*)(uintptr_t, const DroidloomInputEvent*, uintptr_t), bool (*)(uintptr_t, bool),
+         bool (*)(uintptr_t, uint32_t, uint32_t, int32_t, uintptr_t));
+ extern "C" bool droidloom_input_start(void*);
+ extern "C" void droidloom_input_destroy(void*);
+ extern "C" bool droidloom_input_publish(int32_t, int32_t, int64_t, int32_t, int32_t,
+-        uint64_t, uintptr_t, void (*)(uintptr_t));
++        uint64_t, int32_t, uintptr_t, void (*)(uintptr_t));
+ extern "C" void droidloom_input_retire(int32_t, int64_t);
++// 0: not forwarded, 1: forwarded to the compositor, 2: queued until its
++// input connection arrives.
++extern "C" int32_t droidloom_input_pointer_capture(int32_t, bool);
+ 
+ static void releaseToken(uintptr_t token) { delete reinterpret_cast<sp<IBinder>*>(token); }
+ 
+@@ -82,10 +101,17 @@ void DroidloomInput::stop() {
+ 
+ status_t DroidloomInput::transact(uint32_t code, const Parcel& data, Parcel* reply) {
+     if (reply == nullptr || !data.enforceInterface(String16("android.os.IInputFlinger"))) return BAD_VALUE;
+-    const uid_t uid = IPCThreadState::self()->getCallingUid();
+-    if (uid != AID_SYSTEM) return PERMISSION_DENIED;
++    const uid_t caller = IPCThreadState::self()->getCallingUid();
++    ALOGD("Droidloom input transact: code=0x%x caller=%d", code, caller);
++    // Pointer capture is the one request an app causes: InputManagerService
++    // forwards it on the app's own Binder thread, so `caller` names the app
++    // there, not system_server. That request carries the app's uid and is
++    // checked against it below; every other code stays system-only.
++    if (caller != AID_SYSTEM && code != 0x00444c06) return PERMISSION_DENIED;
+     int32_t abi;
+-    if (data.readInt32(&abi) != OK || abi != (code == 0x00444c03 ? 2 : 1)) return BAD_VALUE;
++    // Version 3 adds the native mouse path, the app uid on publication and the
++    // pointer-capture record Android writes back to the compositor.
++    if (data.readInt32(&abi) != OK || abi != 3) return BAD_VALUE;
+     bool okay = false;
+     if (code == 0x00444c03) {
+         sp<IBinder> power;
+@@ -97,16 +123,30 @@ status_t DroidloomInput::transact(uint32_t code, const Parcel& data, Parcel* rep
+             mPower = power;
+         }
+         okay = droidloom_input_start(mNative);
++    } else if (code == 0x00444c06) {
++        // An app requested or released pointer capture; its uid names it.
++        int32_t app_uid, enabled;
++        if (data.readInt32(&app_uid) != OK || data.readInt32(&enabled) != OK || app_uid < 0
++                || (enabled != 0 && enabled != 1) || data.dataAvail() != 0) return BAD_VALUE;
++        // Only the app a request names may make it, so an app cannot capture
++        // the pointer of a window it does not own.
++        if (caller != AID_SYSTEM && caller != static_cast<uid_t>(app_uid)) return PERMISSION_DENIED;
++        const int32_t result = droidloom_input_pointer_capture(app_uid, enabled != 0);
++        ALOGD("Droidloom pointer capture: uid=%d enabled=%d result=%d (0=dropped, 1=forwarded, 2=queued)",
++                app_uid, enabled, result);
++        okay = result != 0;
+     } else {
+-        int32_t task, display = 0, left = 0, top = 0;
++        int32_t task, display = 0, left = 0, top = 0, app_uid = 0;
+         int64_t incarnation;
+         if (data.readInt32(&task) != OK || data.readInt64(&incarnation) != OK || task <= 0 || incarnation <= 0) return BAD_VALUE;
+         if (code == 0x00444c04) {
+             sp<IBinder> token;
+             if (data.readInt32(&display) != OK || data.readInt32(&left) != OK || data.readInt32(&top) != OK
++                    || data.readInt32(&app_uid) != OK || app_uid < 0
+                     || data.readStrongBinder(&token) != OK || token == nullptr || display < 0 || data.dataAvail() != 0) return BAD_VALUE;
+             okay = droidloom_input_publish(task, display, incarnation, left, top,
+-                    reinterpret_cast<uint64_t>(token.get()), reinterpret_cast<uintptr_t>(new sp<IBinder>(token)), releaseToken);
++                    reinterpret_cast<uint64_t>(token.get()), app_uid,
++                    reinterpret_cast<uintptr_t>(new sp<IBinder>(token)), releaseToken);
+         } else if (code == 0x00444c05 && data.dataAvail() == 0) {
+             droidloom_input_retire(task, incarnation);
+             okay = true;
+@@ -212,6 +252,39 @@ bool DroidloomInput::inject(uintptr_t context, const DroidloomInputEvent* event,
+                 AMOTION_EVENT_INVALID_CURSOR_POSITION, ui::Transform{}, event->downTime,
+                 event->eventTime, event->count, properties.data(), coords.data());
+         androidEvent = &motion;
++    } else if (event->kind == 8 && event->count > 0 && event->count <= 32) {
++        // A native mouse: hover and clicks at a position, or, while the app
++        // holds pointer capture, motion deltas under SOURCE_MOUSE_RELATIVE. The
++        // buttons and the action button ride the event exactly as a physical
++        // mouse's do, so views read getButtonState()/getActionButton().
++        std::array<PointerProperties, 32> properties{};
++        std::array<PointerCoords, 32> coords{};
++        for (int32_t i = 0; i < event->count; ++i) {
++            properties[i].id = event->pointers[i].id;
++            properties[i].toolType = ToolType::MOUSE;
++            coords[i].setAxisValue(AMOTION_EVENT_AXIS_X, event->pointers[i].x);
++            coords[i].setAxisValue(AMOTION_EVENT_AXIS_Y, event->pointers[i].y);
++            coords[i].setAxisValue(AMOTION_EVENT_AXIS_PRESSURE, event->pointers[i].pressure);
++            coords[i].setAxisValue(AMOTION_EVENT_AXIS_SIZE, 0.0f);
++            if (event->relative != 0) {
++                coords[i].setAxisValue(AMOTION_EVENT_AXIS_RELATIVE_X, event->relativeX);
++                coords[i].setAxisValue(AMOTION_EVENT_AXIS_RELATIVE_Y, event->relativeY);
++            }
++        }
++        // A relative source has no cursor position and reports its motion in
++        // X/Y as well as the relative axes, exactly as `CursorInputMapper`
++        // builds a captured sample; the engine fills X/Y with the delta.
++        const bool relative = event->relative != 0;
++        motion.initialize(ids.nextId(), 2,
++                relative ? kSourceMouseRelative : AINPUT_SOURCE_MOUSE,
++                ui::LogicalDisplayId{event->display}, {}, event->action, event->actionButton,
++                ftl::Flags<MotionFlag>(event->flags), 0, 0, event->buttons,
++                MotionClassification::NONE, ui::Transform{}, 1.0f, 1.0f,
++                relative ? AMOTION_EVENT_INVALID_CURSOR_POSITION : event->pointers[0].x,
++                relative ? AMOTION_EVENT_INVALID_CURSOR_POSITION : event->pointers[0].y,
++                ui::Transform{}, event->downTime, event->eventTime,
++                event->count, properties.data(), coords.data());
++        androidEvent = &motion;
+     } else if (event->kind == 7) {
+         // A wheel or touchpad: Android's own mouse scroll, which views read
+         // through onGenericMotionEvent. It is its own device, so it never
+diff --git a/android/framework/droidloom-window-policy/src/input.rs b/android/framework/droidloom-window-policy/src/input.rs
+index fdad5b6..5caaf08 100644
+--- a/android/framework/droidloom-window-policy/src/input.rs
++++ b/android/framework/droidloom-window-policy/src/input.rs
+@@ -5,13 +5,27 @@ use droidloom_input_protocol::{Payload, Sample};
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+ const FLAG_CANCELED: i32 = 0x20;
+-/// Event kinds the Android adapter builds: a touchscreen motion, a key and a
+-/// mouse scroll.
++/// Event kinds the Android adapter builds: a touchscreen motion, a key, a
++/// mouse scroll, and a native mouse sample.
+ pub const KIND_TOUCH: i32 = 1;
+ pub const KIND_KEY: i32 = 2;
+ pub const KIND_SCROLL: i32 = 7;
++pub const KIND_MOUSE: i32 = 8;
+ /// `AMOTION_EVENT_ACTION_SCROLL`.
+ const ACTION_SCROLL: i32 = 8;
++/// `AMOTION_EVENT_ACTION_HOVER_MOVE`, `_HOVER_ENTER` and `_HOVER_EXIT`: a
++/// mouse over a window without a contact.
++const ACTION_HOVER_MOVE: i32 = 7;
++const ACTION_HOVER_ENTER: i32 = 9;
++const ACTION_HOVER_EXIT: i32 = 10;
++/// Android `ButtonState` bits, in the host's slot order.
++const BUTTON_PRIMARY: i32 = 1;
++const BUTTON_SECONDARY: i32 = 2;
++const BUTTON_TERTIARY: i32 = 4;
++const BUTTON_BACK: i32 = 8;
++const BUTTON_FORWARD: i32 = 16;
++/// Every mouse button slot this version knows, as a mask.
++const BUTTON_MASK: u32 = (1 << (droidloom_input_protocol::MAX_BUTTON_SLOT + 1)) - 1;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Target {
+@@ -59,6 +73,16 @@ pub struct Event {
+     /// Scroll notches, positive up (`AXIS_VSCROLL`) and right (`AXIS_HSCROLL`).
+     pub vertical_scroll: f32,
+     pub horizontal_scroll: f32,
++    /// Mouse buttons held (`ButtonState` bits) after this sample.
++    pub buttons: i32,
++    /// The button this sample presses or releases, or zero for motion.
++    pub action_button: i32,
++    /// One when `relative_x`/`relative_y` carry captured motion deltas.
++    pub relative: i32,
++    /// Horizontal motion delta in task pixels (`AXIS_RELATIVE_X`).
++    pub relative_x: f32,
++    /// Vertical motion delta in task pixels (`AXIS_RELATIVE_Y`).
++    pub relative_y: f32,
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -81,11 +105,49 @@ struct Key {
+     code: i32,
+ }
+ 
++/// A native mouse, per task: hover, buttons and the position Android sees.
++/// It has no contact and never joins a touch gesture.
++#[derive(Clone, Copy, Default)]
++struct Mouse {
++    /// Task-local physical position.
++    x: f32,
++    y: f32,
++    /// Buttons held, as `1 << slot`.
++    buttons: u32,
++    /// Whether Android has been told the pointer is over the window.
++    hovered: bool,
++    down_time: u64,
++    last_time: u64,
++}
++
++/// The Android button for one slot.
++fn android_button(slot: u8) -> i32 {
++    match slot {
++        droidloom_input_protocol::BUTTON_LEFT => BUTTON_PRIMARY,
++        droidloom_input_protocol::BUTTON_RIGHT => BUTTON_SECONDARY,
++        droidloom_input_protocol::BUTTON_MIDDLE => BUTTON_TERTIARY,
++        droidloom_input_protocol::BUTTON_BACK => BUTTON_BACK,
++        _ => BUTTON_FORWARD,
++    }
++}
++
++/// A held-button mask in Android's `ButtonState` order.
++fn android_buttons(mask: u32) -> i32 {
++    let mut state = 0;
++    for slot in 0..=droidloom_input_protocol::MAX_BUTTON_SLOT {
++        if mask & (1 << slot) != 0 {
++            state |= android_button(slot);
++        }
++    }
++    state
++}
++
+ #[derive(Clone, Default)]
+ pub struct Engine {
+     targets: BTreeMap<i32, Target>,
+     gestures: BTreeMap<i32, Gesture>,
+     keys: BTreeMap<(i32, u32), Key>,
++    mice: BTreeMap<i32, Mouse>,
+     locks: BTreeMap<i32, i32>,
+     // Android resolves injected touchscreen input to one device per display,
+     // not one device per task. Keep the first task's ownership until release;
+@@ -152,6 +214,18 @@ impl Engine {
+                 horizontal,
+             } => Self::scroll(sample, target, x, y, vertical, horizontal),
+             Payload::Key { repeat, serial } => self.key(sample, repeat, serial)?,
++            Payload::Pointer {
++                x,
++                y,
++                dx,
++                dy,
++                buttons,
++                button,
++                flags,
++            } => match self.pointer(sample, target, x, y, dx, dy, buttons, button, flags)? {
++                Some(event) => event,
++                None => return Ok(None),
++            },
+         };
+         Ok(Some(RoutedEvent { target, event }))
+     }
+@@ -317,6 +391,186 @@ impl Engine {
+         event
+     }
+ 
++    /// One native mouse sample: a button transition, captured relative motion,
++    /// hover, or absolute motion. Android receives the `MotionEvent` a physical
++    /// mouse over this window would produce. Touch and key state stay separate:
++    /// a mouse never starts or joins a touch gesture.
++    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
++    fn pointer(
++        &mut self,
++        sample: Sample,
++        target: Target,
++        x: f32,
++        y: f32,
++        dx: f32,
++        dy: f32,
++        buttons: u32,
++        button: u8,
++        flags: u8,
++    ) -> Result<Option<Event>, &'static str> {
++        let pressed = buttons & BUTTON_MASK;
++        let state = self.mice.entry(sample.task).or_default();
++        state.x = x + target.left as f32;
++        state.y = y + target.top as f32;
++        state.last_time = state.last_time.max(sample.timestamp);
++        let previous = state.buttons;
++
++        // A button transition is one Android press or release whose pointer
++        // identity is the button slot, as `CursorInputMapper` builds it for a
++        // physical mouse: the first button is DOWN, a second POINTER_DOWN, and
++        // the last release is UP.
++        if button != droidloom_input_protocol::BUTTON_NONE && pressed != previous {
++            let lifting = previous & (1 << button) != 0;
++            let slots: Vec<u8> = (0..=droidloom_input_protocol::MAX_BUTTON_SLOT)
++                .filter(|slot| {
++                    let mask = if lifting { previous } else { pressed };
++                    mask & (1 << slot) != 0
++                })
++                .collect();
++            let Some(index) = slots.iter().position(|slot| *slot == button) else {
++                return Ok(None);
++            };
++            state.buttons = pressed;
++            state.hovered = true;
++            if previous == 0 {
++                state.down_time = sample.timestamp;
++            }
++            let count = i32::try_from(slots.len()).map_err(|_| "mouse button count")?;
++            let index = i32::try_from(index).map_err(|_| "mouse button index")? << 8;
++            let action = match (lifting, count) {
++                (false, 1) => 0,
++                (false, _) => 5 | index,
++                (true, 1) => 1,
++                (true, _) => 6 | index,
++            };
++            let event = Self::mouse_event(
++                target,
++                state,
++                action,
++                &slots,
++                None,
++                flags & droidloom_input_protocol::POINTER_CAPTURED != 0,
++                sample.timestamp,
++            );
++            if pressed == 0 {
++                state.down_time = 0;
++            }
++            return Ok(Some(event));
++        }
++
++        let held: Vec<u8> = (0..=droidloom_input_protocol::MAX_BUTTON_SLOT)
++            .filter(|slot| pressed & (1 << slot) != 0)
++            .collect();
++        // A captured pointer reports deltas, with or without a button held:
++        // that is the camera motion the app asked for when it captured.
++        // `CursorInputMapper` sends ACTION_MOVE for a relative source even with
++        // no button down, and puts the delta in X/Y as well as the relative
++        // axes, so the app reads the same motion either way.
++        if flags & droidloom_input_protocol::POINTER_RELATIVE != 0 {
++            return Ok(Some(Self::mouse_event(
++                target,
++                state,
++                2,
++                &held,
++                Some((dx, dy)),
++                true,
++                sample.timestamp,
++            )));
++        }
++        // The pointer left the window without a button: Android stops drawing
++        // a hotspot. With a button held it keeps the implicit grab instead.
++        if flags & droidloom_input_protocol::POINTER_ABSENT != 0 && pressed == 0 {
++            if !state.hovered {
++                return Ok(None);
++            }
++            state.hovered = false;
++            state.down_time = 0;
++            return Ok(Some(Self::mouse_event(
++                target,
++                state,
++                ACTION_HOVER_EXIT,
++                &[],
++                None,
++                false,
++                sample.timestamp,
++            )));
++        }
++        let action = if pressed != 0 {
++            2
++        } else if state.hovered {
++            ACTION_HOVER_MOVE
++        } else {
++            state.hovered = true;
++            ACTION_HOVER_ENTER
++        };
++        Ok(Some(Self::mouse_event(
++            target,
++            state,
++            action,
++            &held,
++            None,
++            flags & droidloom_input_protocol::POINTER_CAPTURED != 0,
++            sample.timestamp,
++        )))
++    }
++
++    /// One mouse `MotionEvent`; `slots` are Android pointer identities, one per
++    /// button held, and at least one pointer is always present.
++    #[allow(clippy::cast_precision_loss)]
++    fn mouse_event(
++        target: Target,
++        state: &Mouse,
++        action: i32,
++        slots: &[u8],
++        relative: Option<(f32, f32)>,
++        captured: bool,
++        now: u64,
++    ) -> Event {
++        let delta = relative.unwrap_or((0.0, 0.0));
++        let mut event = Event {
++            kind: KIND_MOUSE,
++            display: target.display,
++            action,
++            flags: if action == 3 { FLAG_CANCELED } else { 0 },
++            count: i32::try_from(slots.len().max(1)).unwrap_or(1),
++            down_time: state.down_time,
++            event_time: now.max(state.last_time),
++            buttons: android_buttons(state.buttons),
++            // Android rejects an injected event that names an action button
++            // unless it is a button press or release, and a rejected press
++            // stops every later sample. A physical mouse's own press is not
++            // injected, so an app reads the held buttons from `buttons` only.
++            action_button: 0,
++            // Every sample of a captured mouse keeps the relative source, button
++            // changes included, so none is read as an absolute position.
++            relative: i32::from(captured),
++            relative_x: if captured { delta.0 } else { 0.0 },
++            relative_y: if captured { delta.1 } else { 0.0 },
++            ..Event::default()
++        };
++        // A relative source carries the motion itself in X/Y, as
++        // `CursorInputMapper` builds it; a button change while captured reports
++        // no motion at all rather than a stale absolute position.
++        let (x, y) = if captured { delta } else { (state.x, state.y) };
++        if slots.is_empty() {
++            event.pointers[0] = Pointer {
++                id: 0,
++                x,
++                y,
++                pressure: 0.0,
++            };
++        }
++        for (slot, pointer) in event.pointers.iter_mut().zip(slots) {
++            *slot = Pointer {
++                id: i32::from(*pointer),
++                x,
++                y,
++                pressure: if state.buttons == 0 { 0.0 } else { 1.0 },
++            };
++        }
++        event
++    }
++
+     fn key(&mut self, sample: Sample, repeat: u16, serial: u64) -> Result<Event, &'static str> {
+         let code = android_keycode(sample.code).ok_or("unsupported evdev key")?;
+         let identity = (sample.task, sample.code);
+@@ -420,6 +674,37 @@ impl Engine {
+                 },
+             });
+         }
++        // A mouse leaves no button held and no stuck drag behind. A hovering
++        // mouse holds no pointer in Android's dispatcher, only a hover state, so
++        // its cancel is a hover exit: an ACTION_CANCEL that names a pointer the
++        // dispatcher never saw is rejected, and the rejection would keep every
++        // later sample waiting for a cancellation that can never be accepted.
++        if let Some(mut mouse) = self.mice.remove(&task) {
++            let slots: Vec<u8> = (0..=droidloom_input_protocol::MAX_BUTTON_SLOT)
++                .filter(|slot| mouse.buttons & (1 << slot) != 0)
++                .collect();
++            let hovered = mouse.hovered;
++            mouse.buttons = 0;
++            if !slots.is_empty() {
++                cancelled.push(RoutedEvent {
++                    target,
++                    event: Self::mouse_event(target, &mouse, 3, &slots, None, false, now),
++                });
++            } else if hovered {
++                cancelled.push(RoutedEvent {
++                    target,
++                    event: Self::mouse_event(
++                        target,
++                        &mouse,
++                        ACTION_HOVER_EXIT,
++                        &[],
++                        None,
++                        false,
++                        now,
++                    ),
++                });
++            }
++        }
+         self.locks.remove(&task);
+         cancelled
+     }
+@@ -687,6 +972,269 @@ mod tests {
+         );
+     }
+ 
++    fn pointer(x: f32, y: f32, buttons: u32, button: u8, flags: u8) -> Sample {
++        Sample {
++            payload: Payload::Pointer {
++                x,
++                y,
++                dx: 0.0,
++                dy: 0.0,
++                buttons,
++                button,
++                flags,
++            },
++            code: u32::from(button),
++            ..touch(0, 0)
++        }
++    }
++
++    fn relative(x: f32, y: f32, dx: f32, dy: f32) -> Sample {
++        Sample {
++            payload: Payload::Pointer {
++                x,
++                y,
++                dx,
++                dy,
++                buttons: 0,
++                button: droidloom_input_protocol::BUTTON_NONE,
++                flags: droidloom_input_protocol::POINTER_RELATIVE
++                    | droidloom_input_protocol::POINTER_CAPTURED,
++            },
++            ..touch(0, 0)
++        }
++    }
++
++    #[test]
++    fn a_mouse_hovers_and_moves_without_any_pressed_button() {
++        let mut engine = Engine::default();
++        engine.publish(target(), 1);
++        let enter = engine
++            .process(pointer(10.0, 20.0, 0, droidloom_input_protocol::BUTTON_NONE, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((enter.kind, enter.action, enter.count), (KIND_MOUSE, 9, 1));
++        assert_eq!((enter.pointers[0].x, enter.pointers[0].y), (40.0, 60.0));
++        assert_eq!((enter.buttons, enter.relative), (0, 0));
++        let moved = engine
++            .process(pointer(11.0, 21.0, 0, droidloom_input_protocol::BUTTON_NONE, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((moved.action, moved.pointers[0].x), (ACTION_HOVER_MOVE, 41.0));
++        // A touch still becomes a touch, not a mouse.
++        let down = engine.process(touch(0, 0)).unwrap().unwrap().event;
++        assert_eq!((down.kind, down.action), (KIND_TOUCH, 0));
++    }
++
++    #[test]
++    fn captured_motion_arrives_as_relative_axes_without_a_contact() {
++        let mut engine = Engine::default();
++        engine.publish(target(), 1);
++        engine
++            .process(pointer(10.0, 20.0, 0, droidloom_input_protocol::BUTTON_NONE, 0))
++            .unwrap();
++        let moved = engine
++            .process(relative(10.0, 20.0, 2.0, -3.0))
++            .unwrap()
++            .unwrap()
++            .event;
++        // A relative source moves with ACTION_MOVE even with no button held,
++        // and carries the delta in X/Y as well as the relative axes.
++        assert_eq!((moved.kind, moved.action), (KIND_MOUSE, 2));
++        assert_eq!(
++            (moved.relative, moved.relative_x, moved.relative_y),
++            (1, 2.0, -3.0)
++        );
++        assert_eq!((moved.pointers[0].x, moved.pointers[0].y), (2.0, -3.0));
++        assert_eq!(moved.buttons, 0);
++        assert_eq!(moved.down_time, 0);
++    }
++
++    #[test]
++    fn a_click_under_capture_reports_no_position_and_keeps_the_relative_source() {
++        use droidloom_input_protocol::{BUTTON_LEFT, POINTER_CAPTURED};
++        let mut engine = Engine::default();
++        engine.publish(target(), 1);
++        engine
++            .process(pointer(10.0, 20.0, 0, droidloom_input_protocol::BUTTON_NONE, 0))
++            .unwrap();
++        // The app holds the pointer: a click must not arrive with the absolute
++        // position its camera would read as a large turn.
++        let click = engine
++            .process(pointer(
++                10.0,
++                20.0,
++                1 << BUTTON_LEFT,
++                BUTTON_LEFT,
++                POINTER_CAPTURED,
++            ))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((click.kind, click.action), (KIND_MOUSE, 0));
++        assert_eq!((click.relative, click.relative_x, click.relative_y), (1, 0.0, 0.0));
++        assert_eq!((click.pointers[0].x, click.pointers[0].y), (0.0, 0.0));
++        // Injected events may name no action button; a held button shows in
++        // `buttons`, which is what the app reads.
++        assert_eq!((click.buttons, click.action_button), (BUTTON_PRIMARY, 0));
++    }
++
++    #[test]
++    fn left_right_and_middle_clicks_map_to_android_buttons_and_pointer_slots() {
++        use droidloom_input_protocol::{BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
++        let mut engine = Engine::default();
++        engine.publish(target(), 1);
++        engine
++            .process(pointer(5.0, 5.0, 0, droidloom_input_protocol::BUTTON_NONE, 0))
++            .unwrap();
++        let left = engine
++            .process(pointer(5.0, 5.0, 1 << BUTTON_LEFT, BUTTON_LEFT, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((left.action, left.count, left.buttons), (0, 1, BUTTON_PRIMARY));
++        assert_eq!((left.action_button, left.pointers[0].id), (0, 0));
++        assert_eq!(left.down_time, 100);
++        let right = engine
++            .process(pointer(
++                5.0,
++                5.0,
++                (1 << BUTTON_LEFT) | (1 << BUTTON_RIGHT),
++                BUTTON_RIGHT,
++                0,
++            ))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((right.action, right.count), (5 | 1 << 8, 2));
++        assert_eq!(
++            (right.action_button, right.buttons),
++            (0, BUTTON_PRIMARY | BUTTON_SECONDARY)
++        );
++        // Lifting the primary while the secondary stays held is POINTER_UP of
++        // the primary, not the end of the gesture.
++        let left_up = engine
++            .process(pointer(5.0, 5.0, 1 << BUTTON_RIGHT, BUTTON_LEFT, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((left_up.action, left_up.count), (6, 2));
++        assert_eq!(
++            (left_up.action_button, left_up.buttons),
++            (0, BUTTON_SECONDARY)
++        );
++        let right_up = engine
++            .process(pointer(5.0, 5.0, 0, BUTTON_RIGHT, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((right_up.action, right_up.count, right_up.buttons), (1, 1, 0));
++        assert_eq!(right_up.action_button, 0);
++        // The middle button is the tertiary button, its own slot.
++        let middle = engine
++            .process(pointer(5.0, 5.0, 1 << BUTTON_MIDDLE, BUTTON_MIDDLE, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((middle.action, middle.count, middle.buttons), (0, 1, BUTTON_TERTIARY));
++        assert_eq!(middle.action_button, 0);
++        let middle_up = engine
++            .process(pointer(5.0, 5.0, 0, BUTTON_MIDDLE, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((middle_up.action, middle_up.buttons), (1, 0));
++    }
++
++    #[test]
++    fn leaving_and_focus_loss_release_the_mouse_without_touching_touch() {
++        use droidloom_input_protocol::{BUTTON_LEFT, BUTTON_NONE, POINTER_ABSENT};
++        let mut engine = Engine::default();
++        engine.publish(target(), 1);
++        engine
++            .process(pointer(5.0, 5.0, 1 << BUTTON_LEFT, BUTTON_LEFT, 0))
++            .unwrap();
++        // A button held off the window keeps the implicit grab.
++        let grabbed = engine
++            .process(pointer(0.0, 0.0, 1 << BUTTON_LEFT, BUTTON_NONE, POINTER_ABSENT))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((grabbed.action, grabbed.buttons), (2, BUTTON_PRIMARY));
++        let released = engine
++            .process(pointer(0.0, 0.0, 0, BUTTON_LEFT, POINTER_ABSENT))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((released.action, released.buttons), (1, 0));
++        let exit = engine
++            .process(pointer(0.0, 0.0, 0, BUTTON_NONE, POINTER_ABSENT))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!(exit.action, ACTION_HOVER_EXIT);
++        assert!(engine
++            .process(pointer(0.0, 0.0, 0, BUTTON_NONE, POINTER_ABSENT))
++            .unwrap()
++            .is_none());
++        // Retiring the task cancels a held button instead of leaving it stuck.
++        engine
++            .process(pointer(5.0, 5.0, 1 << BUTTON_LEFT, BUTTON_LEFT, 0))
++            .unwrap();
++        let cancelled = engine.retire(42, 7, 200);
++        let mouse = cancelled
++            .iter()
++            .find(|event| event.event.kind == KIND_MOUSE)
++            .unwrap();
++        assert_eq!(mouse.event.action, 3);
++        assert_eq!(mouse.event.buttons, 0);
++        assert_eq!(mouse.event.flags & FLAG_CANCELED, FLAG_CANCELED);
++        assert!(engine.process(pointer(1.0, 1.0, 0, BUTTON_NONE, 0)).unwrap().is_none());
++    }
++
++    #[test]
++    fn a_hovering_mouse_ends_with_a_hover_exit_not_a_cancel() {
++        let mut engine = Engine::default();
++        engine.publish(target(), 1);
++        let enter = engine
++            .process(pointer(5.0, 5.0, 0, droidloom_input_protocol::BUTTON_NONE, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!(enter.action, ACTION_HOVER_ENTER);
++        // No button is held, so Android has no pointer to cancel: only the hover
++        // state exists, and a hover exit is what ends it.
++        let cancelled = engine.retire(42, 7, 200);
++        assert_eq!(cancelled.len(), 1);
++        assert_eq!(cancelled[0].event.kind, KIND_MOUSE);
++        assert_eq!(cancelled[0].event.action, ACTION_HOVER_EXIT);
++        assert_eq!(cancelled[0].event.flags, 0);
++    }
++
++    #[test]
++    fn a_mouse_never_becomes_a_touch_or_blocks_another_task_finger() {
++        let mut engine = Engine::default();
++        engine.publish(target(), 1);
++        engine.publish(
++            Target {
++                task: 43,
++                ..target()
++            },
++            1,
++        );
++        engine
++            .process(Sample {
++                task: 43,
++                ..pointer(1.0, 2.0, 0, droidloom_input_protocol::BUTTON_NONE, 0)
++            })
++            .unwrap()
++            .unwrap();
++        // The other task's finger is unaffected: mouse hover is not a contact.
++        let finger = engine.process(touch(0, 0)).unwrap().unwrap().event;
++        assert_eq!((finger.kind, finger.action), (KIND_TOUCH, 0));
++    }
++
+     #[test]
+     fn separate_displays_can_hold_independent_gestures_and_reset_exact_sets() {
+         let mut engine = Engine::default();
+diff --git a/android/framework/droidloom-window-policy/src/input_ffi.rs b/android/framework/droidloom-window-policy/src/input_ffi.rs
+index da54c72..b71ee2c 100644
+--- a/android/framework/droidloom-window-policy/src/input_ffi.rs
++++ b/android/framework/droidloom-window-policy/src/input_ffi.rs
+@@ -12,7 +12,7 @@ use std::{
+ };
+ 
+ #[unsafe(no_mangle)]
+-pub static DROIDLOOM_NATIVE_INPUT_ABI: [u8; 29] = *b"DROIDLOOM_NATIVE_INPUT_ABI=2;";
++pub static DROIDLOOM_NATIVE_INPUT_ABI: [u8; 29] = *b"DROIDLOOM_NATIVE_INPUT_ABI=3;";
+ #[unsafe(no_mangle)]
+ pub static DROIDLOOM_NATIVE_INPUT_WIRE_ABI: [u8; 26] =
+     droidloom_input_protocol::BUILD_COMPATIBILITY;
+@@ -41,6 +41,8 @@ struct Token {
+     /// the same incarnation.
+     identity: u64,
+     display: i32,
++    /// The app's uid, so its pointer-capture request finds this task.
++    uid: i32,
+     release: Release,
+ }
+ impl Drop for Token {
+@@ -62,6 +64,13 @@ struct State {
+     /// dispatcher currently targets its token.
+     controller_focus: Option<(i32, u64)>,
+     controller_target: Option<(i32, u64, u64)>,
++    /// Records travel back to the compositor on the connection it opened,
++    /// which is how an app's pointer capture reaches the host cursor.
++    out: Option<SeqPacket>,
++    /// The task whose app holds pointer capture, if any.
++    capture: Option<(i32, u64)>,
++    /// Capture an app requested before its task's input connection was up.
++    queued_capture: Option<(i32, u64, bool)>,
+ }
+ static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+ fn state() -> std::sync::MutexGuard<'static, State> {
+@@ -188,6 +197,31 @@ impl State {
+             self.controller_target = target;
+         }
+     }
++    /// Tell the compositor that `task`'s app now reads relative motion, or
++    /// stopped. A capture that cannot be delivered is dropped, never assumed.
++    /// 1 when the compositor got the record, 2 when it waits for the input
++    /// connection, 0 when nothing could be sent.
++    fn send_capture(&mut self, task: i32, incarnation: u64, enabled: bool) -> i32 {
++        let Some(out) = self.out.as_ref() else {
++            // The app asked before its task's input connection arrived: hold the
++            // request and deliver it with the connection, never assume it.
++            self.queued_capture = Some((task, incarnation, enabled));
++            return 2;
++        };
++        let Ok(task) = u64::try_from(task) else {
++            return 0;
++        };
++        let Ok(record) =
++            droidloom_input_protocol::encode_pointer_capture(task, incarnation, enabled)
++        else {
++            return 0;
++        };
++        match out.send_record(&record, &[]) {
++            Ok(()) => 1,
++            Err(_) => 0,
++        }
++    }
++
+     fn release_controllers(&mut self) {
+         for id in std::mem::take(&mut self.controllers) {
+             self.controller(CONTROLLER_DETACH, id, -1, 0);
+@@ -217,6 +251,11 @@ impl State {
+         {
+             return;
+         }
++        // A closed task cannot keep the host pointer captured.
++        if self.capture == Some((task, incarnation)) {
++            self.capture = None;
++            self.send_capture(task, incarnation, false);
++        }
+         let mut next = self.engine.clone();
+         if !self.cancel(next.retire(task, incarnation, now())) {
+             self.pending_retire.insert(task, incarnation);
+@@ -239,6 +278,7 @@ pub extern "C" fn droidloom_input_publish(
+     left: i32,
+     top: i32,
+     token_identity: u64,
++    uid: i32,
+     token: usize,
+     release: Release,
+ ) -> bool {
+@@ -250,9 +290,10 @@ pub extern "C" fn droidloom_input_publish(
+         incarnation: u64::try_from(incarnation).unwrap_or(0),
+         identity: token_identity,
+         display,
++        uid,
+         release,
+     };
+-    if task <= 0 || display < 0 || incarnation <= 0 || token_identity == 0 {
++    if task <= 0 || display < 0 || incarnation <= 0 || token_identity == 0 || uid < 0 {
+         return false;
+     }
+     let target = Target {
+@@ -266,6 +307,49 @@ pub extern "C" fn droidloom_input_publish(
+     state().publish(target, token)
+ }
+ 
++/// An app asked Android for pointer capture (`View.requestPointerCapture`).
++///
++/// Its uid names the app; the task it was routed to is the one the host gives
++/// relative motion. A request from an app with no routed task is ignored, and
++/// only the latest capture is forwarded, so a stale release cannot end a newer
++/// one.
++#[unsafe(no_mangle)]
++pub extern "C" fn droidloom_input_pointer_capture(uid: i32, enabled: bool) -> i32 {
++    if uid < 0 {
++        return 0;
++    }
++    let mut state = state();
++    if !enabled {
++        if let Some((task, incarnation)) = state.capture.take() {
++            let owner = state.tokens.get(&task).map_or(-1, |token| token.uid);
++            if owner == uid {
++                return state.send_capture(task, incarnation, false);
++            }
++            // Another app released; the capturing task keeps the pointer.
++            state.capture = Some((task, incarnation));
++        }
++        return 0;
++    }
++    let target = state
++        .tokens
++        .iter()
++        .find(|(_, token)| token.uid == uid)
++        .map(|(task, token)| (*task, token.incarnation));
++    let Some((task, incarnation)) = target else {
++        return 0;
++    };
++    if state.capture == Some((task, incarnation)) {
++        // A window that loses focus has its capture released by Android and
++        // asks again when focus returns. Re-assert instead of assuming the
++        // compositor still holds the lock.
++        return state.send_capture(task, incarnation, true);
++    }
++    if let Some((previous, previous_incarnation)) = state.capture.replace((task, incarnation)) {
++        state.send_capture(previous, previous_incarnation, false);
++    }
++    state.send_capture(task, incarnation, true)
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn droidloom_input_retire(task: i32, incarnation: i64) {
+     let Ok(incarnation) = u64::try_from(incarnation) else {
+@@ -428,6 +512,8 @@ fn listen(handle: &Handle, listener: SeqPacketListener, path: Option<SocketPath>
+             let mut ended = state();
+             ended.reset();
+             ended.release_controllers();
++            ended.out = None;
++            ended.capture = None;
+             drop(ended);
+             // SAFETY: cancellation has finished; this is the matching detach.
+             unsafe { (sink.lifecycle)(sink.context, false) };
+@@ -467,6 +553,8 @@ pub unsafe extern "C" fn droidloom_input_destroy(handle: *mut Handle) {
+     let mut state = state();
+     let retired = state.reset();
+     state.release_controllers();
++    state.out = None;
++    state.capture = None;
+     state.sink = None;
+     if retired {
+         state.engine = Engine::default();
+@@ -525,6 +613,22 @@ fn receive(listener: &SeqPacketListener, wake: &SeqPacket) -> Result<(), String>
+             // another recovery attempt; never admit a fresh DOWN over it.
+             continue;
+         }
++        // The sender reads capture state back on the connection it opened.
++        {
++            let mut state = state();
++            state.out = client
++                .as_fd()
++                .try_clone_to_owned()
++                .ok()
++                .and_then(|fd| SeqPacket::from_owned_fd(fd).ok());
++            state.capture = None;
++            if let Some((task, incarnation, enabled)) = state.queued_capture.take() {
++                if enabled {
++                    state.capture = Some((task, incarnation));
++                }
++                state.send_capture(task, incarnation, enabled);
++            }
++        }
+         let mut bytes = [0; RECORD_BYTES];
+         while ready(client.as_fd(), wake)? {
+             let Ok(mut record) = client.receive_record_into(&mut bytes) else {
+@@ -566,6 +670,9 @@ fn receive(listener: &SeqPacketListener, wake: &SeqPacket) -> Result<(), String>
+                         0,
+                     );
+                 }
++                // Capture state travels the other way; seeing one here means
++                // the peer is confused, and the connection ends.
++                Record::PointerCapture { .. } => break,
+                 Record::Input(sample) => match state.process(sample) {
+                     Ok(()) => {} // accepted, suppressed or stale task incarnation
+                     Err(error) => {
+@@ -581,6 +688,8 @@ fn receive(listener: &SeqPacketListener, wake: &SeqPacket) -> Result<(), String>
+             let mut state = state();
+             state.reset();
+             state.release_controllers();
++            state.out = None;
++            state.capture = None;
+         }
+         // If shutdown woke the inner loop, it must also end the accept loop.
+         if !ready_now(wake)? {
+@@ -727,6 +836,7 @@ mod tests {
+                 incarnation: 7,
+                 identity: 9,
+                 display: 0,
++                uid: 1000,
+                 release: keep_token,
+             },
+         );
+@@ -807,6 +917,7 @@ mod tests {
+                 incarnation: 8,
+                 identity: 10,
+                 display: 0,
++                uid: 1000,
+                 release: keep_token
+             }
+         ));
+@@ -826,6 +937,7 @@ mod tests {
+                 incarnation: 8,
+                 identity: 10,
+                 display: 0,
++                uid: 1000,
+                 release: keep_token
+             }
+         ));
+@@ -850,7 +962,7 @@ mod tests {
+         let _global = GLOBAL_RECEIVER
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        assert_eq!(std::mem::size_of::<Event>(), 584);
++        assert_eq!(std::mem::size_of::<Event>(), 608);
+         let dir = tempfile::tempdir().unwrap();
+         let listener = SeqPacketListener::bind(dir.path().join("input")).unwrap();
+         let (sender, received) = mpsc::channel::<Event>();
+@@ -868,6 +980,7 @@ mod tests {
+             30,
+             40,
+             9,
++            1000,
+             Box::into_raw(Box::new(9_u64)) as usize,
+             release
+         ));
+@@ -909,6 +1022,7 @@ mod tests {
+             0,
+             0,
+             10,
++            1000,
+             Box::into_raw(Box::new(10_u64)) as usize,
+             release
+         ));
+@@ -1055,6 +1169,79 @@ mod tests {
+         }
+     }
+ 
++    fn next_capture(client: &SeqPacket) -> droidloom_input_protocol::Record {
++        let record = client.receive_record().unwrap();
++        droidloom_input_protocol::decode(&record.bytes).unwrap()
++    }
++
++    #[test]
++    fn an_apps_pointer_capture_reaches_the_compositor_and_ends_with_its_task() {
++        use droidloom_input_protocol::Record as InputRecord;
++        let _global = GLOBAL_RECEIVER
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let dir = tempfile::tempdir().unwrap();
++        let listener = SeqPacketListener::bind(dir.path().join("input")).unwrap();
++        let handle = droidloom_input_create(0, accept_all, attach_none, no_controllers);
++        // SAFETY: live Handle and listener; destroy is called once after all I/O.
++        assert!(unsafe { droidloom_input_listen(handle, listener.as_fd().as_raw_fd()) });
++        let token = Box::into_raw(Box::new(61_u64)) as usize;
++        assert!(droidloom_input_publish(61, 0, 3, 0, 0, 61, 1000, token, release));
++        let client = SeqPacket::connect(dir.path().join("input")).unwrap();
++        client
++            .set_io_timeout(Duration::from_secs(2))
++            .unwrap();
++        // The game's uid names the task the host routes input to.
++        droidloom_input_pointer_capture(1000, true);
++        assert_eq!(
++            next_capture(&client),
++            InputRecord::PointerCapture {
++                task: 61,
++                incarnation: 3,
++                enabled: true
++            }
++        );
++        // A repeat request re-asserts the capture: an app asks again when its
++        // window regains focus. A release from another app changes nothing.
++        droidloom_input_pointer_capture(1000, true);
++        assert!(matches!(
++            next_capture(&client),
++            InputRecord::PointerCapture { enabled: true, .. }
++        ));
++        droidloom_input_pointer_capture(2000, false);
++        client.set_nonblocking(true).unwrap();
++        assert!(
++            matches!(client.receive_record(), Err(IpcError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
++        );
++        client.set_nonblocking(false).unwrap();
++        // The app releases, or its task goes: either way the host stops.
++        droidloom_input_pointer_capture(1000, false);
++        assert_eq!(
++            next_capture(&client),
++            InputRecord::PointerCapture {
++                task: 61,
++                incarnation: 3,
++                enabled: false
++            }
++        );
++        droidloom_input_pointer_capture(1000, true);
++        assert!(matches!(
++            next_capture(&client),
++            InputRecord::PointerCapture { enabled: true, .. }
++        ));
++        droidloom_input_retire(61, 3);
++        assert_eq!(
++            next_capture(&client),
++            InputRecord::PointerCapture {
++                task: 61,
++                incarnation: 3,
++                enabled: false
++            }
++        );
++        // SAFETY: stop joins the worker before its callback context is freed.
++        unsafe { droidloom_input_destroy(handle) };
++    }
++
+     #[derive(Debug, PartialEq)]
+     enum ControllerCall {
+         Attach(u32),
+@@ -1116,11 +1303,11 @@ mod tests {
+             .send_record(&encode_controller_focus(Some((61, 3))).unwrap(), &[])
+             .unwrap();
+         let token = Box::into_raw(Box::new(61_u64)) as usize;
+-        assert!(droidloom_input_publish(61, 0, 3, 0, 0, 61, token, release));
++        assert!(droidloom_input_publish(61, 0, 3, 0, 0, 61, 1000, token, release));
+         assert_eq!(next(), ControllerCall::Focus(token));
+         // The task's next activity: same incarnation, a new binder.
+         let page = Box::into_raw(Box::new(62_u64)) as usize;
+-        assert!(droidloom_input_publish(61, 0, 3, 0, 0, 62, page, release));
++        assert!(droidloom_input_publish(61, 0, 3, 0, 0, 62, 1000, page, release));
+         assert_eq!(next(), ControllerCall::Focus(page));
+         droidloom_input_retire(61, 3);
+         assert_eq!(next(), ControllerCall::Focus(0));
+diff --git a/android/inputflinger/0004-droidloom-native-input.patch b/android/inputflinger/0004-droidloom-native-input.patch
+index cd20763..6c15b66 100644
+--- a/android/inputflinger/0004-droidloom-native-input.patch
++++ b/android/inputflinger/0004-droidloom-native-input.patch
+@@ -50,7 +50,7 @@ index 66a8481..598a49c 100644
+  status_t InputManager::onTransact(uint32_t code, const Parcel& data, Parcel* reply,
+                                    uint32_t flags) {
+ +#if !defined(__ANDROID_HOST__)
+-+    if (code >= 0x00444c03 && code <= 0x00444c05) {
+++    if (code >= 0x00444c03 && code <= 0x00444c06) {
+ +        auto input = DroidloomInput::forManager(this);
+ +        return input == nullptr ? INVALID_OPERATION : input->transact(code, data, reply);
+ +    }
+diff --git a/android/inputflinger/README.md b/android/inputflinger/README.md
+index e8e201a..ea667ea 100644
+--- a/android/inputflinger/README.md
++++ b/android/inputflinger/README.md
+@@ -21,9 +21,10 @@ passes the resolved application token into the concrete dispatcher path.
+ `libinputflinger`. `0004-droidloom-native-input.patch` adds an in-process Rust
+ input receiver and a small C++ event-construction adapter. The existing window
+ policy starts InputManager's Rust-owned listener through private transaction
+-`0x00444c03`, native input ABI 2. No init FD or support process is required. WMS
++`0x00444c03`, native input ABI 3. No init FD or support process is required. WMS
+ publishes bounds, application tokens and task incarnations through local native
+-Binder transactions `0x00444c04`/`0x00444c05`, outside its global lock.
++Binder transactions `0x00444c04`/`0x00444c05`, outside its global lock, and an
++app's pointer capture as `0x00444c06`, which `InputManagerService` forwards.
+ Only system_server can configure the listener or publish routes; socket clients are
+ restricted to Android root/system. No public AIDL or stock transaction changes.
+ 
+diff --git a/docs/native-app-integration.md b/docs/native-app-integration.md
+index 2b19ee3..f750f17 100644
+--- a/docs/native-app-integration.md
++++ b/docs/native-app-integration.md
+@@ -118,7 +118,7 @@ existing targeted InputDispatcher path. WMS publishes bounds and application
+ tokens on changes, outside its global lock. This removes per-event task-bounds
+ Binder queries, Java event conversion and the bridge-to-InputFlinger event-parcel
+ transaction. Task/token replacement and disconnects cancel active input before
+-releasing the old Binder token. Input ABI 9 and native input ABI 2 are checked
++releasing the old Binder token. Input ABI 10 and native input ABI 3 are checked
+ across the compiled peers. The framework policy starts the listener and handles
+ infrequent power effects on its existing handler.
+ 
+diff --git a/graphics/droidloom-composer-service/src/main.rs b/graphics/droidloom-composer-service/src/main.rs
+index c0eda0c..615dd4b 100644
+--- a/graphics/droidloom-composer-service/src/main.rs
++++ b/graphics/droidloom-composer-service/src/main.rs
+@@ -40,12 +40,12 @@ fn main() {
+         .expect("input compatibility marker is ASCII");
+     if std::env::args().any(|arg| arg == "--compatibility") {
+         println!(
+-            "{compatibility} DROIDLOOM_TASK_BACKEND_ABI=5; DROIDLOOM_DIRECT_INPUT_ABI=1; DROIDLOOM_NATIVE_INPUT_ABI=2;"
++            "{compatibility} DROIDLOOM_TASK_BACKEND_ABI=5; DROIDLOOM_DIRECT_INPUT_ABI=1; DROIDLOOM_NATIVE_INPUT_ABI=3;"
+         );
+         return;
+     }
+     eprintln!(
+-        "Droidloom Composer {compatibility} DROIDLOOM_TASK_BACKEND_ABI=5; DROIDLOOM_DIRECT_INPUT_ABI=1; DROIDLOOM_NATIVE_INPUT_ABI=2;"
++        "Droidloom Composer {compatibility} DROIDLOOM_TASK_BACKEND_ABI=5; DROIDLOOM_DIRECT_INPUT_ABI=1; DROIDLOOM_NATIVE_INPUT_ABI=3;"
+     );
+     if let Err(error) = run() {
+         eprintln!("Droidloom Composer fatal: {error}");
+diff --git a/graphics/droidloom-denial-protocol/Cargo.toml b/graphics/droidloom-denial-protocol/Cargo.toml
+index 851cdf3..864c060 100644
+--- a/graphics/droidloom-denial-protocol/Cargo.toml
++++ b/graphics/droidloom-denial-protocol/Cargo.toml
+@@ -8,6 +8,7 @@ license.workspace = true
+ repository.workspace = true
+ 
+ [dependencies]
++droidloom-input-protocol = { path = "../droidloom-input-protocol" }
+ droidloom-transport = { path = "../droidloom-transport" }
+ thiserror.workspace = true
+ 
+diff --git a/graphics/droidloom-denial-protocol/src/lib.rs b/graphics/droidloom-denial-protocol/src/lib.rs
+index 79b9f77..3e751c6 100644
+--- a/graphics/droidloom-denial-protocol/src/lib.rs
++++ b/graphics/droidloom-denial-protocol/src/lib.rs
+@@ -20,7 +20,10 @@ pub const MAGIC: [u8; 4] = *b"DLOM";
+ /// Protocol major implemented by this crate.
+ pub const PROTOCOL_MAJOR: u16 = 1;
+ /// Protocol minor implemented by this crate.
+-pub const PROTOCOL_MINOR: u16 = 15;
++///
++/// 16 adds the native mouse input event, so a peer that predates the mouse
++/// path refuses routed input instead of reading a pointer as a touch.
++pub const PROTOCOL_MINOR: u16 = 16;
+ /// Wire version retained by existing records, including initial negotiation.
+ pub const BASE_PROTOCOL_MINOR: u16 = 3;
+ /// Wire version introducing task activation.
+@@ -580,6 +583,25 @@ pub enum InputEvent {
+         /// Horizontal wheel notches in signed 16.16 fixed point, positive right.
+         horizontal_fixed: i32,
+     },
++    /// Native mouse sample routed to one task: hover, motion or a button
++    /// transition. It is not a touch contact and never becomes one.
++    Pointer {
++        /// Logical x coordinate in signed 16.16 fixed point.
++        x_fixed: i32,
++        /// Logical y coordinate in signed 16.16 fixed point.
++        y_fixed: i32,
++        /// Relative horizontal motion in signed 16.16 fixed point, meaningful
++        /// when `flags` marks the sample relative.
++        dx_fixed: i32,
++        /// Relative vertical motion in signed 16.16 fixed point.
++        dy_fixed: i32,
++        /// Buttons still held, as `1 << slot`.
++        buttons: u32,
++        /// Slot whose state changed, or `droidloom_input_protocol::BUTTON_NONE`.
++        button: u8,
++        /// `droidloom_input_protocol::POINTER_*` flags.
++        flags: u8,
++    },
+     /// Linux input key transition.
+     Key {
+         /// Press/release operation.
+@@ -2507,6 +2529,8 @@ fn finish_packet(
+         OP_SET_FULLSCREEN => 13,
+         OP_KEYBOARD_INSET => 14,
+         OP_REFRESH_RATES => 15,
++        // Routed input can now carry a native mouse sample.
++        OP_INPUT => 16,
+         _ => BASE_PROTOCOL_MINOR,
+     };
+     bytes.extend_from_slice(&minor.to_le_bytes());
+@@ -2673,6 +2697,24 @@ fn encode_input(payload: &mut Writer, event: InputEvent) {
+             payload.i32(vertical_fixed);
+             payload.i32(horizontal_fixed);
+         }
++        InputEvent::Pointer {
++            x_fixed,
++            y_fixed,
++            dx_fixed,
++            dy_fixed,
++            buttons,
++            button,
++            flags,
++        } => {
++            payload.u8(4);
++            payload.u8(flags);
++            payload.u8(button);
++            payload.u32(buttons);
++            payload.i32(x_fixed);
++            payload.i32(y_fixed);
++            payload.i32(dx_fixed);
++            payload.i32(dy_fixed);
++        }
+     }
+ }
+ 
+@@ -2699,6 +2741,28 @@ fn decode_input(payload: &mut Reader<'_>) -> Result<InputEvent, WireError> {
+             vertical_fixed: payload.i32()?,
+             horizontal_fixed: payload.i32()?,
+         }),
++        4 => {
++            let flags = payload.u8()?;
++            let button = payload.u8()?;
++            if flags & !droidloom_input_protocol::POINTER_KNOWN_FLAGS != 0
++                || (button != droidloom_input_protocol::BUTTON_NONE
++                    && button > droidloom_input_protocol::MAX_BUTTON_SLOT)
++            {
++                return Err(WireError::InvalidEnum {
++                    field: "pointer flags or button",
++                    value: u64::from(flags).max(u64::from(button)),
++                });
++            }
++            Ok(InputEvent::Pointer {
++                buttons: payload.u32()?,
++                x_fixed: payload.i32()?,
++                y_fixed: payload.i32()?,
++                dx_fixed: payload.i32()?,
++                dy_fixed: payload.i32()?,
++                button,
++                flags,
++            })
++        }
+         value => Err(WireError::InvalidEnum {
+             field: "input event",
+             value: u64::from(value),
+@@ -3278,6 +3342,15 @@ mod tests {
+                 vertical_fixed: -(1 << 15),
+                 horizontal_fixed: 0,
+             },
++            InputEvent::Pointer {
++                x_fixed: 10 << 16,
++                y_fixed: 20 << 16,
++                dx_fixed: -(2 << 16),
++                dy_fixed: 3 << 16,
++                buttons: 1 << droidloom_input_protocol::BUTTON_RIGHT,
++                button: droidloom_input_protocol::BUTTON_RIGHT,
++                flags: droidloom_input_protocol::POINTER_RELATIVE,
++            },
+         ] {
+             round_trip_denial(&DenialMessage::Input {
+                 object: OBJECT,
+diff --git a/graphics/droidloom-input-protocol/src/lib.rs b/graphics/droidloom-input-protocol/src/lib.rs
+index 4d5342f..94fb237 100644
+--- a/graphics/droidloom-input-protocol/src/lib.rs
++++ b/graphics/droidloom-input-protocol/src/lib.rs
+@@ -1,11 +1,17 @@
+ //! Fixed-size records for the Android framework bridge.
+ //!
+ //! The Wayland compositor remains the physical-input authority. This protocol
+-//! carries touch, scroll and keyboard events already routed to one
++//! carries touch, mouse, scroll and keyboard events already routed to one
+ //! authenticated Android task surface. Game controllers are the one exception
+ //! to forwarding: the host hands Android an open evdev descriptor per
+ //! controller, the only record that carries one, and names the task that
+ //! receives their input.
++//!
++//! Mouse and touch are separate paths. A mouse is a pointer without a contact:
++//! it hovers, carries a button state, and, while an app captures it, reports
++//! relative deltas instead of a position. Android is told about a capture
++//! request with one record travelling the other way, so the compositor can
++//! stop moving its cursor and start sending motion deltas.
+ 
+ #![no_std]
+ #![forbid(unsafe_code)]
+@@ -15,7 +21,13 @@ use core::fmt;
+ /// Marker at the start of every input record.
+ pub const MAGIC: [u8; 4] = *b"DLIN";
+ /// Wire protocol major version.
+-pub const PROTOCOL_MAJOR: u16 = 9;
++///
++/// Version 10 adds the mouse path (`KIND_POINTER`) and the capture record
++/// Android sends back (`KIND_POINTER_CAPTURE`). Both components of one
++/// Droidloom release speak the same version; the receiver still refuses any
++/// other, so a mixed pair fails closed instead of misreading a pointer as a
++/// touch.
++pub const PROTOCOL_MAJOR: u16 = 10;
+ 
+ /// Build metadata retained by the native sender for offline package verification.
+ pub const BUILD_COMPATIBILITY: [u8; 26] = compatibility_marker(PROTOCOL_MAJOR);
+@@ -35,7 +47,7 @@ const fn compatibility_marker(mut version: u16) -> [u8; 26] {
+ }
+ 
+ /// Exact size of one sequenced-packet record.
+-pub const RECORD_BYTES: usize = 48;
++pub const RECORD_BYTES: usize = 56;
+ /// Record kind for a touchscreen contact update.
+ pub const KIND_TOUCH: u8 = 1;
+ /// Record kind for one Linux input key transition.
+@@ -55,6 +67,37 @@ pub const KIND_SCROLL: u8 = 7;
+ pub const KIND_CONTROLLER: u8 = 8;
+ /// Record kind for the task that receives game-controller input, or none.
+ pub const KIND_CONTROLLER_FOCUS: u8 = 9;
++/// Record kind for one native mouse sample: hover, motion, or a button
++/// transition.
++pub const KIND_POINTER: u8 = 10;
++/// Record kind for an Android app's pointer-capture state, sent from Android
++/// to the compositor.
++pub const KIND_POINTER_CAPTURE: u8 = 11;
++
++/// Mouse button slot 0: the primary (left) button.
++pub const BUTTON_LEFT: u8 = 0;
++/// Mouse button slot 1: the secondary (right) button.
++pub const BUTTON_RIGHT: u8 = 1;
++/// Mouse button slot 2: the tertiary (middle) button.
++pub const BUTTON_MIDDLE: u8 = 2;
++/// Mouse button slot 3: the first side button.
++pub const BUTTON_BACK: u8 = 3;
++/// Mouse button slot 4: the second side button.
++pub const BUTTON_FORWARD: u8 = 4;
++/// Marks a mouse record that carries no button transition.
++pub const BUTTON_NONE: u8 = u8::MAX;
++/// Highest mouse button slot understood by both sides.
++pub const MAX_BUTTON_SLOT: u8 = BUTTON_FORWARD;
++
++/// The pointer moved with a relative delta instead of a new position.
++pub const POINTER_RELATIVE: u8 = 1 << 0;
++/// The pointer left the task's window; without a held button this is a hover
++/// exit, and with one it keeps the implicit grab on the last position.
++pub const POINTER_ABSENT: u8 = 1 << 1;
++/// The host is capturing the pointer for this task.
++pub const POINTER_CAPTURED: u8 = 1 << 2;
++/// Every pointer flag this version defines.
++pub const POINTER_KNOWN_FLAGS: u8 = POINTER_RELATIVE | POINTER_ABSENT | POINTER_CAPTURED;
+ /// Highest pointer identity accepted by Android `MotionEvent`.
+ pub const MAX_POINTER_ID: u32 = 31;
+ /// Highest key identity defined by Linux's evdev input ABI.
+@@ -85,6 +128,8 @@ pub enum InputProtocolError {
+     Record,
+     /// Game controller identities are non-zero.
+     Controller,
++    /// Mouse button slots and pointer flags are bounded by this version.
++    Pointer,
+ }
+ 
+ impl fmt::Display for InputProtocolError {
+@@ -101,6 +146,7 @@ impl fmt::Display for InputProtocolError {
+             Self::Incarnation => "input requires a positive framework task incarnation",
+             Self::Record => "invalid routed input record",
+             Self::Controller => "game controller identity must be non-zero",
++            Self::Pointer => "invalid mouse button slot or pointer flag",
+         })
+     }
+ }
+@@ -221,6 +267,102 @@ pub fn encode_scroll(
+     Ok(record)
+ }
+ 
++/// Encode one native mouse sample for a task: hover, motion, or a button
++/// transition at `x_fixed`/`y_fixed` with `buttons` still held afterwards.
++///
++/// `button` names the slot whose state changed, or `BUTTON_NONE`. A
++/// `POINTER_RELATIVE` sample carries the motion in `dx_fixed`/`dy_fixed`,
++/// which is what an app with pointer capture reads; Android keeps the sample's
++/// position for apps that also look at it.
++///
++/// # Errors
++///
++/// Rejects display and task identities Android cannot represent, unknown
++/// pointer flags, and button slots outside `MAX_BUTTON_SLOT`.
++#[allow(clippy::too_many_arguments)]
++pub fn encode_pointer(
++    android_display: u32,
++    task_id: u64,
++    timestamp_nanos: u64,
++    flags: u8,
++    buttons: u32,
++    button: u8,
++    x_fixed: i32,
++    y_fixed: i32,
++    dx_fixed: i32,
++    dy_fixed: i32,
++    incarnation: u64,
++) -> Result<[u8; RECORD_BYTES], InputProtocolError> {
++    if incarnation == 0 || incarnation > i64::MAX as u64 {
++        return Err(InputProtocolError::Incarnation);
++    }
++    if android_display > i32::MAX as u32 {
++        return Err(InputProtocolError::AndroidDisplay);
++    }
++    let task_id = u32::try_from(task_id).map_err(|_| InputProtocolError::TaskId)?;
++    if task_id == 0 || task_id > i32::MAX as u32 {
++        return Err(InputProtocolError::TaskId);
++    }
++    if flags & !POINTER_KNOWN_FLAGS != 0 {
++        return Err(InputProtocolError::Pointer);
++    }
++    if button != BUTTON_NONE && button > MAX_BUTTON_SLOT {
++        return Err(InputProtocolError::Pointer);
++    }
++
++    let mut record = [0_u8; RECORD_BYTES];
++    record[0..4].copy_from_slice(&MAGIC);
++    record[4..6].copy_from_slice(&PROTOCOL_MAJOR.to_le_bytes());
++    record[6] = KIND_POINTER;
++    record[7] = flags;
++    // The routing fields sit where every other input record puts them:
++    // display 8, timestamp 16, task 36, incarnation 40. The pointer's second
++    // delta takes the word those records leave unused at 48.
++    record[8..12].copy_from_slice(&android_display.to_le_bytes());
++    record[12..16].copy_from_slice(&buttons.to_le_bytes());
++    record[16..24].copy_from_slice(&timestamp_nanos.to_le_bytes());
++    record[24..28].copy_from_slice(&x_fixed.to_le_bytes());
++    record[28..32].copy_from_slice(&y_fixed.to_le_bytes());
++    record[32..36].copy_from_slice(&dx_fixed.to_le_bytes());
++    record[36..40].copy_from_slice(&task_id.to_le_bytes());
++    record[40..48].copy_from_slice(&incarnation.to_le_bytes());
++    record[48..52].copy_from_slice(&dy_fixed.to_le_bytes());
++    record[52] = button;
++    // Bytes 53..56 are reserved and remain zero.
++    Ok(record)
++}
++
++/// Encode an app's pointer-capture state for the task it belongs to.
++///
++/// Android sends this after the framework accepted or released a capture
++/// request, so the compositor can lock its cursor and send relative deltas.
++///
++/// # Errors
++///
++/// Rejects task identities and incarnations Android cannot represent.
++pub fn encode_pointer_capture(
++    task_id: u64,
++    incarnation: u64,
++    enabled: bool,
++) -> Result<[u8; RECORD_BYTES], InputProtocolError> {
++    if incarnation == 0 || incarnation > i64::MAX as u64 {
++        return Err(InputProtocolError::Incarnation);
++    }
++    let task_id = u32::try_from(task_id).map_err(|_| InputProtocolError::TaskId)?;
++    if task_id == 0 || task_id > i32::MAX as u32 {
++        return Err(InputProtocolError::TaskId);
++    }
++
++    let mut record = [0_u8; RECORD_BYTES];
++    record[0..4].copy_from_slice(&MAGIC);
++    record[4..6].copy_from_slice(&PROTOCOL_MAJOR.to_le_bytes());
++    record[6] = KIND_POINTER_CAPTURE;
++    record[7] = u8::from(enabled);
++    record[36..40].copy_from_slice(&task_id.to_le_bytes());
++    record[40..48].copy_from_slice(&incarnation.to_le_bytes());
++    Ok(record)
++}
++
+ /// Encode one routed Linux input key transition.
+ ///
+ /// The key code remains in evdev space on the wire. The Android framework
+@@ -475,6 +617,24 @@ pub enum Payload {
+         /// Host route sequence number.
+         serial: u64,
+     },
++    /// Native mouse sample: hover, motion, or one button transition.
++    Pointer {
++        /// Task-local position in physical pixels.
++        x: f32,
++        /// Task-local position in physical pixels.
++        y: f32,
++        /// Relative motion in the same pixels, when `flags` has
++        /// `POINTER_RELATIVE`.
++        dx: f32,
++        /// Relative motion, vertical.
++        dy: f32,
++        /// Buttons still held, as `1 << slot`.
++        buttons: u32,
++        /// The slot whose state changed, or `BUTTON_NONE`.
++        button: u8,
++        /// `POINTER_*` flags of this sample.
++        flags: u8,
++    },
+ }
+ 
+ /// One validated native input receiver record.
+@@ -495,6 +655,15 @@ pub enum Record {
+     /// The task that receives game-controller input: task and incarnation,
+     /// or `None` to drop it.
+     ControllerFocus(Option<(i32, u64)>),
++    /// An Android app enabled or released pointer capture on its task.
++    PointerCapture {
++        /// Task whose window holds the capture.
++        task: i32,
++        /// Framework lifetime identity of that task.
++        incarnation: u64,
++        /// True when the app now reads relative motion.
++        enabled: bool,
++    },
+ }
+ 
+ /// Decode exactly one packet. Only an attaching controller carries a
+@@ -552,6 +721,29 @@ pub fn decode(bytes: &[u8]) -> Result<Record, InputProtocolError> {
+     }
+     let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+     let wide = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
++    if bytes[6] == KIND_POINTER_CAPTURE {
++        // Android's only record travelling back to the compositor: the task's
++        // capture state, never a routed sample.
++        if bytes[7] > 1 || bytes[8..36].iter().any(|byte| *byte != 0) {
++            return Err(InputProtocolError::Record);
++        }
++        if bytes[48..].iter().any(|byte| *byte != 0) {
++            return Err(InputProtocolError::Record);
++        }
++        let task = i32::try_from(word(36)).map_err(|_| InputProtocolError::TaskId)?;
++        if task <= 0 {
++            return Err(InputProtocolError::TaskId);
++        }
++        let incarnation = wide(40);
++        if incarnation == 0 || incarnation > i64::MAX as u64 {
++            return Err(InputProtocolError::Incarnation);
++        }
++        return Ok(Record::PointerCapture {
++            task,
++            incarnation,
++            enabled: bytes[7] != 0,
++        });
++    }
+     let display = i32::try_from(word(8)).map_err(|_| InputProtocolError::AndroidDisplay)?;
+     let task = i32::try_from(word(36)).map_err(|_| InputProtocolError::TaskId)?;
+     if task <= 0 {
+@@ -588,6 +780,33 @@ pub fn decode(bytes: &[u8]) -> Result<Record, InputProtocolError> {
+             },
+         }));
+     }
++    if bytes[6] == KIND_POINTER {
++        let flags = bytes[7];
++        let button = bytes[52];
++        if flags & !POINTER_KNOWN_FLAGS != 0
++            || (button != BUTTON_NONE && button > MAX_BUTTON_SLOT)
++            || bytes[53..].iter().any(|byte| *byte != 0)
++        {
++            return Err(InputProtocolError::Pointer);
++        }
++        return Ok(Record::Input(Sample {
++            display,
++            task,
++            incarnation,
++            timestamp,
++            action: 0,
++            code: u32::from(button),
++            payload: Payload::Pointer {
++                x: fixed(24),
++                y: fixed(28),
++                dx: fixed(32),
++                dy: fixed(48),
++                buttons: word(12),
++                button,
++                flags,
++            },
++        }));
++    }
+     let payload = match bytes[6] {
+         KIND_TOUCH if action <= 3 && code <= MAX_POINTER_ID && bytes[34..36] == [0, 0] => {
+             Payload::Touch {
+@@ -930,4 +1149,189 @@ mod tests {
+     fn invalid_task_close_fails_closed() {
+         assert_eq!(encode_task_close(0), Err(InputProtocolError::TaskId));
+     }
++
++    #[test]
++    fn pointer_record_has_stable_little_endian_layout() {
++        let record = encode_pointer(
++            3,
++            29,
++            0x0102_0304_0506_0708,
++            POINTER_RELATIVE | POINTER_CAPTURED,
++            0b101,
++            BUTTON_RIGHT,
++            5 << 16,
++            6 << 16,
++            -(2 << 16),
++            7 << 16,
++            42,
++        )
++        .unwrap();
++
++        assert_eq!(RECORD_BYTES, 56);
++        assert_eq!(&record[0..4], b"DLIN");
++        assert_eq!(&record[4..6], &PROTOCOL_MAJOR.to_le_bytes());
++        assert_eq!(record[6], KIND_POINTER);
++        assert_eq!(record[7], POINTER_RELATIVE | POINTER_CAPTURED);
++        assert_eq!(&record[8..12], &3_u32.to_le_bytes());
++        assert_eq!(&record[12..16], &5_u32.to_le_bytes());
++        assert_eq!(&record[16..24], &0x0102_0304_0506_0708_u64.to_le_bytes());
++        assert_eq!(&record[24..28], &(5_i32 << 16).to_le_bytes());
++        assert_eq!(&record[28..32], &(6_i32 << 16).to_le_bytes());
++        assert_eq!(&record[32..36], &(-(2_i32 << 16)).to_le_bytes());
++        assert_eq!(&record[36..40], &29_u32.to_le_bytes());
++        assert_eq!(&record[40..48], &42_u64.to_le_bytes());
++        assert_eq!(&record[48..52], &(7_i32 << 16).to_le_bytes());
++        assert_eq!(record[52], BUTTON_RIGHT);
++        assert_eq!(&record[53..56], &[0; 3]);
++    }
++
++    #[test]
++    fn pointer_samples_round_trip_hover_buttons_and_relative_motion() {
++        let hover = encode_pointer(0, 42, 100, 0, 0, BUTTON_NONE, 5 << 16, 6 << 16, 0, 0, 7)
++            .unwrap();
++        let Record::Input(sample) = decode(&hover).unwrap() else {
++            panic!("pointer expected")
++        };
++        assert_eq!((sample.task, sample.incarnation, sample.code), (42, 7, 255));
++        assert_eq!(
++            sample.payload,
++            Payload::Pointer {
++                x: 5.0,
++                y: 6.0,
++                dx: 0.0,
++                dy: 0.0,
++                buttons: 0,
++                button: BUTTON_NONE,
++                flags: 0,
++            }
++        );
++        let press = encode_pointer(
++            0,
++            42,
++            101,
++            0,
++            1 << BUTTON_LEFT,
++            BUTTON_LEFT,
++            5 << 16,
++            6 << 16,
++            0,
++            0,
++            7,
++        )
++        .unwrap();
++        let Record::Input(sample) = decode(&press).unwrap() else {
++            panic!("pointer expected")
++        };
++        assert_eq!(
++            sample.payload,
++            Payload::Pointer {
++                x: 5.0,
++                y: 6.0,
++                dx: 0.0,
++                dy: 0.0,
++                buttons: 1 << BUTTON_LEFT,
++                button: BUTTON_LEFT,
++                flags: 0,
++            }
++        );
++        // A captured pointer moves without any button held.
++        let relative = encode_pointer(
++            0,
++            42,
++            102,
++            POINTER_RELATIVE | POINTER_CAPTURED,
++            0,
++            BUTTON_NONE,
++            5 << 16,
++            6 << 16,
++            -(3 << 15),
++            2 << 16,
++            7,
++        )
++        .unwrap();
++        let Record::Input(sample) = decode(&relative).unwrap() else {
++            panic!("pointer expected")
++        };
++        assert_eq!(
++            sample.payload,
++            Payload::Pointer {
++                x: 5.0,
++                y: 6.0,
++                dx: -1.5,
++                dy: 2.0,
++                buttons: 0,
++                button: BUTTON_NONE,
++                flags: POINTER_RELATIVE | POINTER_CAPTURED,
++            }
++        );
++        let absent = encode_pointer(0, 42, 103, POINTER_ABSENT, 0, BUTTON_NONE, 0, 0, 0, 0, 7)
++            .unwrap();
++        assert!(matches!(
++            decode(&absent).unwrap(),
++            Record::Input(Sample {
++                payload: Payload::Pointer {
++                    flags: POINTER_ABSENT,
++                    ..
++                },
++                ..
++            })
++        ));
++    }
++
++    #[test]
++    fn pointer_records_reject_unknown_flags_slots_and_reserved_bytes() {
++        assert_eq!(
++            encode_pointer(0, 42, 100, 0, 0, MAX_BUTTON_SLOT + 1, 0, 0, 0, 0, 7),
++            Err(InputProtocolError::Pointer)
++        );
++        assert_eq!(
++            encode_pointer(0, 42, 100, 0x80, 0, BUTTON_NONE, 0, 0, 0, 0, 7),
++            Err(InputProtocolError::Pointer)
++        );
++        assert_eq!(
++            encode_pointer(0, 0, 100, 0, 0, BUTTON_NONE, 0, 0, 0, 0, 7),
++            Err(InputProtocolError::TaskId)
++        );
++        let valid = encode_pointer(0, 42, 100, 0, 0, BUTTON_NONE, 0, 0, 0, 0, 7).unwrap();
++        for (offset, value) in [(53, 1), (52, MAX_BUTTON_SLOT + 1), (7, 0x80)] {
++            let mut malformed = valid;
++            malformed[offset] = value;
++            assert!(decode(&malformed).is_err(), "offset {offset}");
++        }
++    }
++
++    #[test]
++    fn pointer_capture_records_travel_back_and_fail_closed() {
++        let enabled = encode_pointer_capture(42, 7, true).unwrap();
++        assert_eq!(
++            decode(&enabled),
++            Ok(Record::PointerCapture {
++                task: 42,
++                incarnation: 7,
++                enabled: true
++            })
++        );
++        let released = encode_pointer_capture(42, 7, false).unwrap();
++        assert_eq!(
++            decode(&released),
++            Ok(Record::PointerCapture {
++                task: 42,
++                incarnation: 7,
++                enabled: false
++            })
++        );
++        assert_eq!(
++            encode_pointer_capture(0, 7, true),
++            Err(InputProtocolError::TaskId)
++        );
++        assert_eq!(
++            encode_pointer_capture(42, 0, true),
++            Err(InputProtocolError::Incarnation)
++        );
++        for (record, offset, value) in [(enabled, 7, 2), (enabled, 8, 1), (enabled, 48, 1)] {
++            let mut malformed = record;
++            malformed[offset] = value;
++            assert!(decode(&malformed).is_err(), "offset {offset}");
++        }
++    }
+ }
+diff --git a/graphics/droidloom-wayland/Cargo.toml b/graphics/droidloom-wayland/Cargo.toml
+index 03401d7..75a6de9 100644
+--- a/graphics/droidloom-wayland/Cargo.toml
++++ b/graphics/droidloom-wayland/Cargo.toml
+@@ -30,6 +30,7 @@ sctk-adwaita = { version = "0.11.1", default-features = false, features = ["ab_g
+ smithay-client-toolkit = { workspace = true, features = ["xkbcommon"] }
+ thiserror.workspace = true
+ wayland-client.workspace = true
++wayland-cursor = "0.31.14"
+ wayland-scanner = "0.31.10"
+ wayland-protocols.workspace = true
+ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+diff --git a/graphics/droidloom-wayland/src/capture_cursor.rs b/graphics/droidloom-wayland/src/capture_cursor.rs
+new file mode 100644
+index 0000000..11ece14
+--- /dev/null
++++ b/graphics/droidloom-wayland/src/capture_cursor.rs
+@@ -0,0 +1,66 @@
++//! The host cursor while an Android app reads relative motion.
++//!
++//! Locking the pointer stops the compositor from moving its cursor, but it
++//! keeps drawing the image where the pointer was. A game that looks around
++//! with the mouse wants no cursor on screen, so the presenter sets a null
++//! cursor when the lock is taken and puts the theme's arrow back at the
++//! hotspot the moment the lock ends.
++
++use smithay_client_toolkit::compositor::CompositorState;
++use smithay_client_toolkit::shm::Shm;
++use wayland_client::protocol::wl_pointer::WlPointer;
++use wayland_client::protocol::wl_surface::WlSurface;
++use wayland_client::{Connection, QueueHandle};
++
++use crate::App;
++
++/// The theme cursor the presenter puts back after capture ends.
++pub(super) struct CaptureCursor {
++    theme: wayland_cursor::CursorTheme,
++    surface: Option<WlSurface>,
++}
++
++impl CaptureCursor {
++    pub(super) fn new(conn: &Connection, shm: &Shm) -> Option<Self> {
++        let theme = wayland_cursor::CursorTheme::load(conn, shm.wl_shm().clone(), 24).ok()?;
++        Some(Self {
++            theme,
++            surface: None,
++        })
++    }
++
++    /// Hide the cursor: with no surface the compositor has nothing to draw.
++    pub(super) fn hide(&self, pointer: &WlPointer, serial: u32) {
++        pointer.set_cursor(serial, None, 0, 0);
++    }
++
++    /// Put the theme's default arrow back, at its own hotspot.
++    pub(super) fn show(
++        &mut self,
++        qh: &QueueHandle<App>,
++        compositor: &CompositorState,
++        pointer: &WlPointer,
++        serial: u32,
++    ) -> bool {
++        let Some(cursor) = self.theme.get_cursor("default") else {
++            return false;
++        };
++        let image = &cursor[0];
++        let (width, height) = image.dimensions();
++        let (hot_x, hot_y) = image.hotspot();
++        let buffer = (**image).clone();
++        let surface = match self.surface.clone() {
++            Some(surface) => surface,
++            None => {
++                let surface = compositor.create_surface(qh);
++                self.surface = Some(surface.clone());
++                surface
++            }
++        };
++        surface.attach(Some(&buffer), 0, 0);
++        surface.damage(0, 0, width as i32, height as i32);
++        surface.commit();
++        pointer.set_cursor(serial, Some(&surface), hot_x as i32, hot_y as i32);
++        true
++    }
++}
+diff --git a/graphics/droidloom-wayland/src/input.rs b/graphics/droidloom-wayland/src/input.rs
+index 349d120..24ea09f 100644
+--- a/graphics/droidloom-wayland/src/input.rs
++++ b/graphics/droidloom-wayland/src/input.rs
+@@ -2,8 +2,9 @@
+ use droidloom_denial_ipc::{IpcError, SeqPacket};
+ use droidloom_denial_protocol::{InputEvent, TouchAction};
+ use droidloom_input_protocol::{
+-    MAX_POINTER_ID, PROTOCOL_MAJOR, RECORD_BYTES, encode_controller, encode_controller_focus,
+-    encode_display_power, encode_key, encode_scroll, encode_touch, scale_fixed,
++    MAX_POINTER_ID, PROTOCOL_MAJOR, RECORD_BYTES, Record, decode, encode_controller,
++    encode_controller_focus, encode_display_power, encode_key, encode_pointer, encode_scroll,
++    encode_touch, scale_fixed,
+ };
+ use std::{
+     collections::{BTreeMap, VecDeque},
+@@ -32,6 +33,9 @@ pub(super) struct DirectInput {
+     controllers: BTreeMap<u32, OwnedFd>,
+     /// The task controllers go to, as task and incarnation.
+     controller_focus: Option<(u64, u64)>,
++    /// Capture the Android app enabled or released: task, incarnation and
++    /// whether the app now reads relative motion.
++    captures: VecDeque<(u64, u64, bool)>,
+ }
+ 
+ impl DirectInput {
+@@ -61,6 +65,8 @@ impl DirectInput {
+         socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+         self.disconnect();
+         self.socket = Some(socket);
++        // A new connection has no capture until Android reports one.
++        self.captures.clear();
+         if let Some(power) = self.power {
+             self.enqueue(encode_display_power(power))?;
+         }
+@@ -119,9 +125,15 @@ impl DirectInput {
+         self.socket = None; // EOF makes InputFlinger cancel held input.
+         self.queue.clear();
+         self.pointers.clear();
++        self.captures.clear();
+         self.requested = false;
+     }
+ 
++    /// The next capture state Android reported, in arrival order.
++    pub fn take_capture(&mut self) -> Option<(u64, u64, bool)> {
++        self.captures.pop_front()
++    }
++
+     pub fn set_power(&mut self, power: bool) -> Result<(), String> {
+         if self.power == Some(power) {
+             return Ok(());
+@@ -289,6 +301,45 @@ impl DirectInput {
+                     route.incarnation,
+                 )
+             }
++            InputEvent::Pointer {
++                x_fixed,
++                y_fixed,
++                dx_fixed,
++                dy_fixed,
++                buttons,
++                button,
++                flags,
++            } => {
++                // Position and motion are logical; Android takes the task's
++                // physical pixels, exactly as touch and scroll are scaled.
++                let (x, y) = match (
++                    scale_fixed(x_fixed, scale.0, scale.1),
++                    scale_fixed(y_fixed, scale.0, scale.1),
++                ) {
++                    (Ok(x), Ok(y)) => (x, y),
++                    _ => return self.fail("invalid pointer scale or coordinates"),
++                };
++                let (dx, dy) = match (
++                    scale_fixed(dx_fixed, scale.0, scale.1),
++                    scale_fixed(dy_fixed, scale.0, scale.1),
++                ) {
++                    (Ok(dx), Ok(dy)) => (dx, dy),
++                    _ => return self.fail("invalid pointer delta"),
++                };
++                encode_pointer(
++                    route.display,
++                    route.task,
++                    timestamp,
++                    flags,
++                    buttons,
++                    button,
++                    x,
++                    y,
++                    dx,
++                    dy,
++                    route.incarnation,
++                )
++            }
+             InputEvent::Navigation { .. } => {
+                 return Err("navigation injection is not implemented".into());
+             }
+@@ -353,17 +404,65 @@ impl DirectInput {
+         })
+     }
+ 
+-    pub fn notify_ready(&mut self, descriptors: &[libc::pollfd]) {
+-        if let Some((fd, _)) = self.fd() {
+-            if descriptors.iter().any(|p| {
+-                p.fd == fd
+-                    && p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+-                        != 0
+-            }) {
+-                self.disconnect();
++    /// Read the receiver's records. Android sends only pointer-capture state
++    /// back on this socket; any other record is a protocol error and ends the
++    /// connection, so a misdialed peer cannot look like an app that captured
++    /// the pointer.
++    fn receive_captures(&mut self) {
++        loop {
++            let received = match self.socket.as_ref() {
++                Some(socket) => socket.receive_record(),
++                None => return,
++            };
++            match received {
++                Ok(record) => {
++                    let Ok(Record::PointerCapture {
++                        task,
++                        incarnation,
++                        enabled,
++                    }) = decode(&record.bytes)
++                    else {
++                        self.disconnect();
++                        return;
++                    };
++                    if !record.descriptors.is_empty() {
++                        self.disconnect();
++                        return;
++                    }
++                    self.captures
++                        .push_back((u64::try_from(task).unwrap_or(0), incarnation, enabled));
++                }
++                Err(IpcError::Io(error))
++                    if matches!(
++                        error.kind(),
++                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
++                    ) =>
++                {
++                    return;
++                }
++                Err(_) => {
++                    self.disconnect();
++                    return;
++                }
+             }
+         }
+     }
++
++    pub fn notify_ready(&mut self, descriptors: &[libc::pollfd]) {
++        let Some((fd, _)) = self.fd() else {
++            return;
++        };
++        let Some(readiness) = descriptors.iter().find(|p| p.fd == fd) else {
++            return;
++        };
++        if readiness.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
++            self.disconnect();
++            return;
++        }
++        if readiness.revents & libc::POLLIN != 0 {
++            self.receive_captures();
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -371,7 +470,7 @@ mod tests {
+     use super::*;
+     use droidloom_denial_ipc::ProtocolSocket;
+     use droidloom_denial_protocol::{AndroidMessage, KeyAction};
+-    use droidloom_input_protocol::{Payload, Record, decode};
++    use droidloom_input_protocol::{Payload, Record, decode, encode_pointer_capture};
+ 
+     fn route() -> Route {
+         Route {
+@@ -551,6 +650,81 @@ mod tests {
+         assert!(receiver.receive_record().is_err());
+     }
+ 
++    fn pointer(flags: u8, button: u8, buttons: u32) -> InputEvent {
++        InputEvent::Pointer {
++            x_fixed: 10 << 16,
++            y_fixed: 4 << 16,
++            dx_fixed: -(2 << 16),
++            dy_fixed: 1 << 16,
++            buttons,
++            button,
++            flags,
++        }
++    }
++
++    #[test]
++    fn mouse_sites_scale_positions_and_deltas_like_every_other_sample() {
++        let (mut input, receiver) = connected();
++        let right = droidloom_input_protocol::BUTTON_RIGHT;
++        let flags = droidloom_input_protocol::POINTER_RELATIVE
++            | droidloom_input_protocol::POINTER_CAPTURED;
++        input
++            .send(route(), (3, 2), 1, 100, pointer(flags, right, 1 << right))
++            .unwrap();
++        let sample = sample(&receiver);
++        assert_eq!((sample.task, sample.incarnation), (42, 7));
++        assert_eq!(
++            sample.payload,
++            Payload::Pointer {
++                x: 15.0,
++                y: 6.0,
++                dx: -3.0,
++                dy: 1.5,
++                buttons: 1 << right,
++                button: right,
++                flags,
++            }
++        );
++    }
++
++    #[test]
++    fn capture_records_from_android_reach_the_presenter_and_a_stray_record_ends_it() {
++        let (mut input, receiver) = connected();
++        let fd = input.fd().unwrap().0;
++        receiver
++            .send_record(&encode_pointer_capture(42, 7, true).unwrap(), &[])
++            .unwrap();
++        input.notify_ready(&[libc::pollfd {
++            fd,
++            events: libc::POLLIN,
++            revents: libc::POLLIN,
++        }]);
++        assert_eq!(input.take_capture(), Some((42, 7, true)));
++        assert!(input.fd().is_some(), "capture traffic keeps the socket");
++        receiver
++            .send_record(&encode_pointer_capture(42, 7, false).unwrap(), &[])
++            .unwrap();
++        input.notify_ready(&[libc::pollfd {
++            fd,
++            events: libc::POLLIN,
++            revents: libc::POLLIN,
++        }]);
++        assert_eq!(input.take_capture(), Some((42, 7, false)));
++        // Anything else travelling this way is a broken peer.
++        receiver
++            .send_record(
++                &droidloom_input_protocol::encode_touch(0, 42, 100, 0, 0, 0, 0, 0, 7).unwrap(),
++                &[],
++            )
++            .unwrap();
++        input.notify_ready(&[libc::pollfd {
++            fd,
++            events: libc::POLLIN,
++            revents: libc::POLLIN,
++        }]);
++        assert!(input.fd().is_none());
++    }
++
+     #[test]
+     fn scroll_is_scaled_to_buffer_pixels_and_keeps_its_notches() {
+         let (mut input, receiver) = connected();
+diff --git a/graphics/droidloom-wayland/src/main.rs b/graphics/droidloom-wayland/src/main.rs
+index b1a7d35..d9901c0 100644
+--- a/graphics/droidloom-wayland/src/main.rs
++++ b/graphics/droidloom-wayland/src/main.rs
+@@ -3,6 +3,7 @@
+ #![deny(unsafe_op_in_unsafe_fn)]
+ 
+ mod activation;
++mod capture_cursor;
+ mod clipboard;
+ mod clock;
+ mod colour;
+@@ -23,7 +24,9 @@ mod keys;
+ mod layers;
+ mod links;
+ mod media;
++mod mouse;
+ mod notifications;
++mod pointer_capture;
+ mod presentation_audit;
+ mod readiness;
+ mod resize;
+@@ -130,7 +133,6 @@ const HIDE_GRACE: Duration = Duration::from_millis(250);
+ /// How long a task keeps its composition targets after `SurfaceFlinger` last
+ /// composed it: the time `SurfaceFlinger` keeps its `RenderEngine` after a draw.
+ const IDLE_TARGETS: Duration = Duration::from_secs(10);
+-const LEFT_BUTTON: u32 = 0x110;
+ const FRACTIONAL_SCALE_DENOMINATOR: u32 = 120;
+ const MAX_BUFFER_DIMENSION: u32 = 16_384;
+ 
+@@ -338,6 +340,8 @@ struct TaskWindow {
+     /// The toplevel asked to be fullscreen. The compositor decides; this only
+     /// avoids repeating.
+     fullscreen: bool,
++    /// The user's own fullscreen from F11, apart from what the app asks for.
++    user_fullscreen: bool,
+     /// Present while Android lays the window out around the on-screen
+     /// keyboard instead of the compositor moving it.
+     keyboard_inset: Option<insets::DenialKeyboardInsetV1>,
+@@ -363,7 +367,7 @@ impl TaskWindow {
+     /// On a desktop it stays in its window, as in Android's desktop mode:
+     /// the user makes it fullscreen.
+     fn update_fullscreen(&mut self) {
+-        let fullscreen = self.immersive && self.phone;
++        let fullscreen = self.user_fullscreen || (self.immersive && self.phone);
+         if self.fullscreen != fullscreen
+             && let Some(window) = self.window.as_ref().filter(|_| !self.closing)
+         {
+@@ -423,18 +427,21 @@ impl Contact {
+     }
+ }
+ 
+-// A cancelled/replaced shared stream also invalidates contacts waiting behind
+-// clipboard synchronization. Preserve keyboard events, which are independent.
++// A cancelled/replaced shared touch stream also invalidates contacts waiting
++// behind clipboard synchronization. Preserve keyboard events, which are
++// independent. The mouse is not part of this stream: a stale finger can never
++// become a button, and `Mouse::clear` retires buttons on its own path.
+ fn clear_contact_state(
+-    pointer: &mut Option<Contact>,
+     touches: &mut BTreeMap<i32, Contact>,
+     deferred: &mut VecDeque<(TaskObjectId, InputEvent, u64)>,
+ ) {
+-    *pointer = None;
+     touches.clear();
+     deferred.retain(|(_, event, _)| !matches!(event, InputEvent::Touch { .. }));
+ }
+ 
++/// Linux's `KEY_F11`: the host toggles the window's fullscreen with it.
++const KEY_F11: u32 = 87;
++
+ struct App {
+     activation: activation::Activation,
+     layer_globals: layers::Globals,
+@@ -497,7 +504,27 @@ struct App {
+     pointer: Option<wl_pointer::WlPointer>,
+     touch: Option<wl_touch::WlTouch>,
+     focused: Option<TaskObjectId>,
+-    pointer_contact: Option<Contact>,
++    /// The host mouse: hover, buttons and captured relative motion. It has its
++    /// own path and never becomes a touch contact.
++    mouse: mouse::Mouse,
++    /// Wayland pointer lock and relative motion, used only while an Android
++    /// app holds pointer capture.
++    pointer_capture: pointer_capture::Capture,
++    /// The theme cursor put back when capture ends; hidden while it lasts.
++    capture_cursor: Option<capture_cursor::CaptureCursor>,
++    /// True while the host cursor is hidden for a capture.
++    cursor_hidden: bool,
++    /// Relative motion gathered in this turn, sent as one sample.
++    pending_relative: Option<(TaskObjectId, (i32, i32))>,
++    /// The pointer's last surface-local position, kept while the pointer is
++    /// locked so a released menu lands under the real cursor.
++    last_pointer_surface: Option<(f64, f64)>,
++    /// The event queue, kept for cursor surfaces made outside a callback.
++    qh: QueueHandle<Self>,
++    /// The serial of the last `wl_pointer.enter`, needed to hide the cursor.
++    pointer_enter_serial: Option<u32>,
++    /// The compositor connection, kept for cursor changes outside callbacks.
++    conn: Connection,
+     touch_contacts: BTreeMap<i32, Contact>,
+     // Touch and mouse share Android's injected pointer device; keys are separate.
+     motion_times: input_time::Stream,
+@@ -506,6 +533,10 @@ struct App {
+     next_buffer_id: u64,
+     next_input_serial: u64,
+     direct_input: input::DirectInput,
++    /// A capture request the host could not apply yet. Android asks once, when
++    /// its window changes state, and the host may still be binding that
++    /// window; keep the request and retry it every turn.
++    pending_capture: Option<(u64, u64)>,
+     socket_path: PathBuf,
+     fatal: Option<String>,
+ }
+@@ -1282,6 +1313,7 @@ impl App {
+                 immersive: false,
+                 phone: self.window_policy.is_mobile(),
+                 fullscreen: false,
++                user_fullscreen: false,
+                 keyboard_inset,
+                 keyboard_logical: 0,
+                 keyboard_sent: None,
+@@ -2044,6 +2076,7 @@ impl App {
+ 
+     fn remove_task(&mut self, object: TaskObjectId) {
+         self.retire_feedback(object, frame_timeline::Terminal::Epoch);
++        self.forget_mouse(object);
+         self.retire_contacts(Some(object));
+         self.task_work.remove(object);
+         self.activation.remove(object);
+@@ -2311,7 +2344,7 @@ impl App {
+                 {
+                     eprintln!("Droidloom graphics: fallback targets allocated on demand");
+                 }
+-                self.pump_direct_input()?;
++                self.pump_direct_input(qh)?;
+                 self.publish_display_power()?;
+             }
+             EndpointAction::TimelinesBound { .. }
+@@ -2465,16 +2498,12 @@ impl App {
+             self.remove_task(object);
+         }
+         self.focused = None;
+-        self.pointer_contact = None;
++        self.clear_mouse_input();
+         self.touch_contacts.clear();
+     }
+ 
+     fn clear_contacts(&mut self) {
+-        clear_contact_state(
+-            &mut self.pointer_contact,
+-            &mut self.touch_contacts,
+-            &mut self.clipboard_inputs,
+-        );
++        clear_contact_state(&mut self.touch_contacts, &mut self.clipboard_inputs);
+     }
+ 
+     fn retire_contacts(&mut self, object: Option<TaskObjectId>) {
+@@ -2493,13 +2522,11 @@ impl App {
+                     }
+                 }
+             }
++            self.forget_mouse(object);
+             if !self
+-                .pointer_contact
+-                .is_some_and(|contact| contact.object == object)
+-                && !self
+-                    .touch_contacts
+-                    .values()
+-                    .any(|contact| contact.object == object)
++                .touch_contacts
++                .values()
++                .any(|contact| contact.object == object)
+                 && !self.clipboard_inputs.iter().any(|(owner, event, _)| {
+                     *owner == object && matches!(event, InputEvent::Touch { .. })
+                 })
+@@ -2525,7 +2552,6 @@ impl App {
+             }
+         } else if self.endpoint.is_some() {
+             let mut contacts: Vec<_> = self.touch_contacts.values().copied().collect();
+-            contacts.extend(self.pointer_contact);
+             // Legacy policy groups by task. Every route needs retirement.
+             contacts.sort_by_key(|contact| contact.object);
+             contacts.dedup_by_key(|contact| contact.object);
+@@ -2602,6 +2628,258 @@ impl App {
+         }
+     }
+ 
++    /// A pointer position inside `object`'s window, or the origin outside one.
++    fn pointer_position(
++        &self,
++        object: Option<TaskObjectId>,
++        position: (f64, f64),
++    ) -> (i32, i32) {
++        object.map_or((0, 0), |object| self.fixed_position(object, position))
++    }
++
++    /// One mouse sample, stamped like a pointer device's.
++    fn send_mouse(&mut self, report: mouse::Report, millis: u32) {
++        let time = if millis == 0 {
++            self.synthesized_time()
++        } else {
++            self.input_time(input_time::Device::Pointer, millis)
++        };
++        if let Err(error) = time
++            .and_then(|time| self.send_input(report.object, report.event(), time))
++        {
++            self.fail(&error);
++        }
++    }
++
++    /// Relative motion while an Android app holds pointer capture, converted
++    /// from the surface's logical units to the task's physical pixels.
++    ///
++    /// A mouse can report over 1000 samples a second. Every sample sent
++    /// separately means a socket write and a Binder injection each, so the
++    /// deltas of one event-loop turn are added up and sent once. Nothing waits
++    /// longer than that turn, so the camera sees the same motion.
++    fn relative_motion(&mut self, dx: f64, dy: f64) {
++        let Some(object) = self.mouse.captured() else {
++            return;
++        };
++        let scale = self.tasks.get(&object).map_or(1.0, |task| {
++            f64::from(task.applied_scale_120) / f64::from(FRACTIONAL_SCALE_DENOMINATOR)
++        });
++        let delta = (fixed_16_16(dx * scale), fixed_16_16(dy * scale));
++        match self.pending_relative.as_mut() {
++            Some(pending) => {
++                pending.1 = (
++                    pending.1.0.saturating_add(delta.0),
++                    pending.1.1.saturating_add(delta.1),
++                );
++            }
++            None => self.pending_relative = Some((object, delta)),
++        }
++    }
++
++    /// Send the relative motion gathered in this turn as one sample.
++    fn flush_relative(&mut self) {
++        let Some((_object, delta)) = self.pending_relative.take() else {
++            return;
++        };
++        if let Some(report) = self.mouse.relative(delta) {
++            self.send_mouse(report, 0);
++        }
++    }
++
++    /// F11: the focused Android window fills the screen, or goes back to its
++    /// window with the compositor's own border.
++    fn toggle_fullscreen(&mut self) {
++        let Some(object) = self.focused else {
++            return;
++        };
++        let Some(task) = self.tasks.get_mut(&object) else {
++            return;
++        };
++        if task.headless() || task.closing {
++            return;
++        }
++        task.user_fullscreen = !task.user_fullscreen;
++        task.update_fullscreen();
++    }
++
++    /// The compositor dropped the lock: give the cursor back and resume
++    /// absolute motion.
++    fn pointer_unlocked(&mut self) {
++        self.mouse.release_capture();
++        self.pointer_capture.disable();
++        self.show_cursor();
++        // The user took the pointer back, as Escape does. Do not lock it again
++        // for a request that is still waiting; Android asks again on focus.
++        self.pending_capture = None;
++        eprintln!("Droidloom pointer capture: the compositor released the pointer");
++    }
++
++    /// The pointer the capture request names, or why the host cannot lock it
++    /// yet.
++    fn lock_pointer(
++        &mut self,
++        qh: &QueueHandle<Self>,
++        task: u64,
++        incarnation: u64,
++    ) -> Result<(), &'static str> {
++        let object = self
++            .tasks
++            .iter()
++            .find_map(|(object, window)| {
++                window
++                    .input_route
++                    .is_some_and(|route| route.task == task && route.incarnation == incarnation)
++                    .then_some(*object)
++            })
++            .ok_or("no window routes that task")?;
++        if self
++            .tasks
++            .get(&object)
++            .is_some_and(|task| task.closing)
++        {
++            return Err("its window is closing");
++        }
++        if self.focused != Some(object) {
++            return Err("its window is not focused");
++        }
++        let Some(surface) = self
++            .tasks
++            .get(&object)
++            .and_then(TaskWindow::surface)
++            .cloned()
++        else {
++            return Err("its window has no surface");
++        };
++        let Some(pointer) = self.pointer.clone() else {
++            return Err("the compositor gives the seat no pointer");
++        };
++        if !self.pointer_capture.enable(qh, &surface, &pointer) {
++            return Err("the compositor offers no pointer constraints or relative pointers");
++        }
++        let position = self.mouse.position_fixed();
++        self.mouse.capture(object, position);
++        self.hide_cursor();
++        eprintln!("Droidloom pointer capture: task={task} locked; sending relative motion");
++        Ok(())
++    }
++
++    /// Android's capture state for the task it names. A capture is only
++    /// honoured for the task the host routes input to, so a background app
++    /// can never take the pointer.
++    fn apply_pointer_capture(
++        &mut self,
++        qh: &QueueHandle<Self>,
++        task: u64,
++        incarnation: u64,
++        enabled: bool,
++    ) {
++        if !enabled {
++            if self.mouse.captured().is_none() && !self.pointer_capture.locked() {
++                // Nothing holds the pointer: a repeated release costs nothing.
++                self.pending_capture = None;
++                return;
++            }
++            eprintln!("Droidloom pointer capture: task={task} released; absolute motion resumes");
++            self.pending_capture = None;
++            self.pending_relative = None;
++            self.mouse.release_capture();
++            self.pointer_capture.disable();
++            self.show_cursor();
++            return;
++        }
++        if self.mouse.captured().is_some() && self.pointer_capture.locked() {
++            // Android re-asserts the capture when its window changes state.
++            // The pointer is already locked, so do not lock it or move the
++            // cursor again.
++            self.pending_capture = None;
++            return;
++        }
++        match self.lock_pointer(qh, task, incarnation) {
++            Ok(()) => self.pending_capture = None,
++            Err(reason) => {
++                if self.pending_capture != Some((task, incarnation)) {
++                    eprintln!("Droidloom pointer capture: task={task} waits: {reason}");
++                }
++                self.pending_capture = Some((task, incarnation));
++            }
++        }
++    }
++
++    /// Release every held button and the capture, without touching fingers.
++    fn clear_mouse_input(&mut self) {
++        for report in self.mouse.clear() {
++            self.send_mouse(report, 0);
++        }
++        if self.pointer_capture.locked() {
++            self.pointer_capture.disable();
++            self.show_cursor();
++        }
++    }
++
++    /// Drop the mouse only when `object` owned any part of it.
++    fn forget_mouse(&mut self, object: TaskObjectId) {
++        if self.mouse.owns(object) {
++            self.clear_mouse_input();
++        }
++    }
++
++    /// Hide the host cursor while the app reads relative motion.
++    fn hide_cursor(&mut self) {
++        if self.cursor_hidden {
++            return;
++        }
++        let Some(pointer) = self.pointer.clone() else {
++            return;
++        };
++        let Some(serial) = self.pointer_enter_serial else {
++            eprintln!(
++                "Droidloom pointer capture: no pointer enter serial, so the cursor cannot be hidden"
++            );
++            return;
++        };
++        if self.capture_cursor.is_none() {
++            self.capture_cursor = capture_cursor::CaptureCursor::new(&self.conn, &self.shm);
++        }
++        let Some(cursor) = self.capture_cursor.as_ref() else {
++            eprintln!("Droidloom pointer capture: no cursor theme, so the cursor stays visible");
++            return;
++        };
++        cursor.hide(&pointer, serial);
++        self.cursor_hidden = true;
++    }
++
++    /// Put the cursor back the moment the app stops reading relative motion.
++    fn show_cursor(&mut self) {
++        if !self.cursor_hidden {
++            return;
++        }
++        self.cursor_hidden = false;
++        let Some(pointer) = self.pointer.clone() else {
++            return;
++        };
++        let Some(serial) = self.pointer_enter_serial else {
++            return;
++        };
++        let qh = self.qh.clone();
++        let compositor = self.compositor.clone();
++        let shown = self
++            .capture_cursor
++            .as_mut()
++            .is_some_and(|cursor| cursor.show(&qh, &compositor, &pointer, serial));
++        if !shown {
++            self.show_themed_cursor(&self.conn);
++        }
++        // Android stopped receiving positions while the pointer was locked.
++        // Tell it where the real cursor is, so a menu is hit where it is seen.
++        if let (Some(object), Some(position)) = (self.focused, self.last_pointer_surface) {
++            let position = self.fixed_position(object, position);
++            if let Some(report) = self.mouse.motion(Some(object), position) {
++                self.send_mouse(report, 0);
++            }
++        }
++    }
++
+     /// Send one event stamped with its hardware time on the shared monotonic clock.
+     fn send_input(
+         &mut self,
+@@ -2681,7 +2959,8 @@ impl App {
+         Ok(true)
+     }
+ 
+-    fn pump_direct_input(&mut self) -> Result<(), PresenterError> {
++    fn pump_direct_input(&mut self, qh: &QueueHandle<Self>) -> Result<(), PresenterError> {
++        self.flush_relative();
+         for change in self.controllers.take() {
+             let result = match change {
+                 controllers::Change::Added(id, fd) => self.direct_input.add_controller(id, fd),
+@@ -2703,13 +2982,28 @@ impl App {
+         if let Err(error) = self.direct_input.flush() {
+             eprintln!("Droidloom input: {error}");
+         }
++        // Android reports pointer capture on the same socket it reads input
++        // from; the compositor locks its cursor only for the task it routes.
++        // Only a change of state writes a line; Android re-asserts its
++        // capture on every window change and that must stay cheap.
++        while let Some((task, incarnation, enabled)) = self.direct_input.take_capture() {
++            self.apply_pointer_capture(qh, task, incarnation, enabled);
++        }
++        if let Some((task, incarnation)) = self.pending_capture {
++            self.apply_pointer_capture(qh, task, incarnation, true);
++        }
+         if self
+             .endpoint
+             .as_ref()
+             .is_some_and(DenialEndpoint::direct_input)
+             && self.direct_input.fd().is_none()
+         {
++            // The receiver cancels its held input on EOF; the host must not
++            // keep a button or a capture of its own either.
+             self.clear_contacts();
++            self.mouse.clear();
++            self.pointer_capture.disable();
++            self.show_cursor();
+         }
+         if let Some(endpoint) = self
+             .endpoint
+@@ -2831,6 +3125,9 @@ impl App {
+         if self.focused == object {
+             return Ok(());
+         }
++        // Input never follows the user to another Android task: held buttons
++        // and a capture belong to the window that had them.
++        self.clear_mouse_input();
+         if let Some(previous) = self.focused
+             && let Some(task) = self.tasks.get_mut(&previous)
+         {
+@@ -3572,6 +3869,7 @@ impl SeatHandler for App {
+                 .open_pointer(qh, &seat)
+                 .map(|pointer| {
+                     self.input_timestamps.pointer(&pointer, qh);
++                    self.pointer_capture.attach(qh, &pointer);
+                     self.pointer = Some(pointer);
+                 })
+                 .map_err(|error| error.to_string()),
+@@ -3620,9 +3918,12 @@ impl SeatHandler for App {
+                     })
+                     .is_some_and(|data| data.seat() == &seat) =>
+             {
++                self.clear_mouse_input();
++                self.pointer_capture.detach();
+                 self.retire_contacts(None);
+                 self.input_timestamps.remove(input_time::Device::Pointer);
+                 self.pointer = None;
++                self.pointer_enter_serial = None;
+                 self.forget_title_bar_pointer();
+             }
+             Capability::Touch
+@@ -3702,6 +4003,12 @@ impl KeyboardHandler for App {
+         {
+             self.activation.input(serial, data.seat(), surface);
+         }
++        if event.raw_code == KEY_F11 {
++            // F11 is the host's: the Android window goes fullscreen and back,
++            // and the guest never sees the key.
++            self.toggle_fullscreen();
++            return;
++        }
+         if let Some(object) = self.focused
+             && let Err(error) = self
+                 .input_time(input_time::Device::Keyboard, event.time)
+@@ -3758,6 +4065,11 @@ impl KeyboardHandler for App {
+         event: KeyEvent,
+     ) {
+         self.clipboard.serial(serial);
++        if event.raw_code == KEY_F11 {
++            // Its press went to the host, so its release must not reach the
++            // guest as an unmatched key up.
++            return;
++        }
+         if let Some(object) = self.focused
+             && let Err(error) = self
+                 .input_time(input_time::Device::Keyboard, event.time)
+@@ -3777,6 +4089,7 @@ impl KeyboardHandler for App {
+         }
+     }
+ 
++
+     fn update_modifiers(
+         &mut self,
+         _conn: &Connection,
+@@ -3834,6 +4147,7 @@ impl PointerHandler for App {
+         let (mut vertical, mut horizontal) = (scroll::Axis::default(), scroll::Axis::default());
+         let mut scroll_time = 0;
+         for event in events {
++            self.last_pointer_surface = Some(event.position);
+             if let PointerEventKind::Press { serial, .. } = event.kind
+                 && let Some(data) =
+                     _pointer.data::<smithay_client_toolkit::seat::pointer::PointerData>()
+@@ -3845,76 +4159,51 @@ impl PointerHandler for App {
+             {
+                 self.clipboard.serial(serial);
+             }
++            if let PointerEventKind::Enter { serial } = event.kind {
++                // The serial `set_cursor` accepts for this pointer, kept so the
++                // cursor can be hidden while an app captures it.
++                self.pointer_enter_serial = Some(serial);
++            }
+             if self.title_bar_event(conn, qh, _pointer, event) {
+                 continue;
+             }
+             let object = self.task_for_surface(&event.surface);
+             match event.kind {
+-                PointerEventKind::Press { button, time, .. } if button == LEFT_BUTTON => {
+-                    if self.pointer_contact.is_some() {
+-                        self.retire_contacts(None);
+-                    }
+-                    let Some(object) = object else { continue };
+-                    let (x_fixed, y_fixed) = self.fixed_position(object, event.position);
+-                    let contact = Contact {
+-                        object,
+-                        pointer_id: u32::MAX,
+-                        position_fixed: (x_fixed, y_fixed),
++                // A mouse button is a button, not a touch contact: Android
++                // builds the `MotionEvent` a physical mouse would produce, and
++                // nothing here presses the screen.
++                PointerEventKind::Press { button, time, .. } => {
++                    let Some(button) = mouse::Button::from_evdev(button) else {
++                        continue;
+                     };
+-                    let sent =
+-                        self.input_time(input_time::Device::Pointer, time)
+-                            .and_then(|time| {
+-                                self.send_input(object, contact.event(TouchAction::Down), time)
+-                            });
+-                    match sent {
+-                        Err(error) => self.fail(&error),
+-                        Ok(true) => self.pointer_contact = Some(contact),
+-                        Ok(false) => {}
++                    // A click lands where the motion of this turn left it.
++                    self.flush_relative();
++                    let position = self.pointer_position(object, event.position);
++                    if let Some(report) = self.mouse.button(object, position, button, true) {
++                        self.send_mouse(report, time);
+                     }
+                 }
+-                PointerEventKind::Motion { time } => {
+-                    let Some(mut contact) = self.pointer_contact else {
++                PointerEventKind::Release { button, time, .. } => {
++                    let Some(button) = mouse::Button::from_evdev(button) else {
+                         continue;
+                     };
+-                    // Coordinates belong to event.surface, not a newly focused task.
+-                    if object == Some(contact.object) {
+-                        contact.position_fixed =
+-                            self.fixed_position(contact.object, event.position);
+-                    }
+-                    let sent =
+-                        self.input_time(input_time::Device::Pointer, time)
+-                            .and_then(|time| {
+-                                self.send_input(
+-                                    contact.object,
+-                                    contact.event(TouchAction::Motion),
+-                                    time,
+-                                )
+-                            });
+-                    match sent {
+-                        Err(error) => self.fail(&error),
+-                        Ok(true) => self.pointer_contact = Some(contact),
+-                        Ok(false) => {}
++                    self.flush_relative();
++                    let position = self.pointer_position(object, event.position);
++                    if let Some(report) = self.mouse.button(object, position, button, false) {
++                        self.send_mouse(report, time);
+                     }
+                 }
+-                PointerEventKind::Release { button, time, .. } if button == LEFT_BUTTON => {
+-                    let Some(mut contact) = self.pointer_contact.take() else {
+-                        continue;
+-                    };
+-                    if object == Some(contact.object) {
+-                        contact.position_fixed =
+-                            self.fixed_position(contact.object, event.position);
++                // Hover and motion are absolute unless an app captured the
++                // pointer, in which case the relative-pointer protocol speaks.
++                PointerEventKind::Motion { time } => {
++                    let position = self.pointer_position(object, event.position);
++                    if let Some(report) = self.mouse.motion(object, position) {
++                        self.send_mouse(report, time);
+                     }
+-                    if let Err(error) =
+-                        self.input_time(input_time::Device::Pointer, time)
+-                            .and_then(|time| {
+-                                self.send_input(
+-                                    contact.object,
+-                                    contact.event(TouchAction::Up),
+-                                    time,
+-                                )
+-                            })
+-                    {
+-                        self.fail(&error);
++                }
++                PointerEventKind::Leave { .. } => {
++                    if let Some(report) = self.mouse.motion(None, (0, 0)) {
++                        self.send_mouse(report, 0);
+                     }
+                 }
+                 PointerEventKind::Axis {
+@@ -4277,7 +4566,15 @@ fn run() -> Result<(), PresenterError> {
+         pointer: None,
+         touch: None,
+         focused: None,
+-        pointer_contact: None,
++        mouse: mouse::Mouse::default(),
++        pointer_capture: pointer_capture::Capture::bind(&globals, &qh),
++        capture_cursor: None,
++        cursor_hidden: false,
++        pending_relative: None,
++        last_pointer_surface: None,
++        qh: qh.clone(),
++        pointer_enter_serial: None,
++        conn: conn.clone(),
+         touch_contacts: BTreeMap::new(),
+         motion_times: input_time::Stream::default(),
+         key_times: input_time::Stream::default(),
+@@ -4285,6 +4582,7 @@ fn run() -> Result<(), PresenterError> {
+         next_buffer_id: 0,
+         next_input_serial: 0,
+         direct_input: input::DirectInput::default(),
++        pending_capture: None,
+         socket_path,
+         fatal: None,
+     };
+@@ -4319,7 +4617,7 @@ fn run_presenter_loop(
+         app.drain_endpoint(&qh)?;
+         app.refresh_frame_timelines(&qh)?;
+         app.flush_timeline_frames(&qh)?;
+-        app.pump_direct_input()?;
++        app.pump_direct_input(&qh)?;
+         app.pump_content_threads();
+         app.drain_layers(&qh, &mut layer_tasks)?;
+         app.pump_text_input();
+@@ -4890,7 +5188,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn contact_retirement_clears_shared_task_routes_pointer_and_deferred_touches() {
++    fn contact_retirement_clears_shared_task_routes_and_deferred_touches() {
+         let first = Contact {
+             object: TaskObjectId(1),
+             pointer_id: 0,
+@@ -4901,11 +5199,6 @@ mod tests {
+             pointer_id: 1,
+             ..first
+         };
+-        let mouse = Contact {
+-            pointer_id: u32::MAX,
+-            ..first
+-        };
+-        let mut pointer = Some(mouse);
+         let mut touches = BTreeMap::from([(0, first), (1, second)]);
+         let key = InputEvent::Key {
+             action: KeyAction::Down,
+@@ -4915,20 +5208,17 @@ mod tests {
+         let mut deferred = VecDeque::from([
+             (first.object, first.event(TouchAction::Down), 1),
+             (second.object, second.event(TouchAction::Motion), 2),
+-            (mouse.object, mouse.event(TouchAction::Up), 3),
+             (first.object, key.clone(), 4),
+         ]);
+-        clear_contact_state(&mut pointer, &mut touches, &mut deferred);
+-        assert!(pointer.is_none() && touches.is_empty());
++        clear_contact_state(&mut touches, &mut deferred);
++        assert!(touches.is_empty());
+         assert_eq!(deferred, VecDeque::from([(first.object, key, 4)]));
+         // Late UP/MOTION callbacks cannot find an old owner after reconnect,
+         // surface removal or seat/capability retirement.
+         assert!(touches.remove(&0).is_none());
+         assert!(touches.get(&1).is_none());
+         touches.insert(0, first);
+-        pointer = Some(mouse);
+         assert_eq!(touches[&0].object, first.object);
+-        assert_eq!(pointer.unwrap().pointer_id, u32::MAX);
+     }
+ 
+     #[test]
+diff --git a/graphics/droidloom-wayland/src/mouse.rs b/graphics/droidloom-wayland/src/mouse.rs
+new file mode 100644
+index 0000000..c73c1b7
+--- /dev/null
++++ b/graphics/droidloom-wayland/src/mouse.rs
+@@ -0,0 +1,456 @@
++//! Native mouse state: hover, buttons, and captured relative motion.
++//!
++//! A mouse is not a finger. Absolute samples keep menus, lists and ordinary
++//! views working, and each button is reported as its own transition so Android
++//! can build the `MotionEvent` a physical mouse would produce. While an
++//! Android app holds pointer capture the compositor locks the Wayland pointer
++//! and forwards deltas instead of a position, exactly as the platform does for
++//! a real mouse in relative mode. Nothing here turns a mouse into a touch
++//! contact, and the touch path never reaches this module.
++
++use droidloom_denial_protocol::{InputEvent, TaskObjectId};
++use droidloom_input_protocol::{
++    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_NONE, BUTTON_RIGHT,
++    POINTER_ABSENT, POINTER_CAPTURED, POINTER_RELATIVE,
++};
++
++/// `BTN_LEFT` and its neighbours from Linux's input-event codes.
++const BTN_LEFT_CODE: u32 = 0x110;
++const BTN_RIGHT_CODE: u32 = 0x111;
++const BTN_MIDDLE_CODE: u32 = 0x112;
++const BTN_SIDE_CODE: u32 = 0x113;
++const BTN_EXTRA_CODE: u32 = 0x114;
++
++/// One host mouse button, in the slot order Android's pointer model expects:
++/// the primary button first, then the secondary, then the rest.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Button {
++    Left,
++    Right,
++    Middle,
++    Back,
++    Forward,
++}
++
++impl Button {
++    /// Android keys buttons by slot: 0 primary, 1 secondary, 2 tertiary.
++    fn slot(self) -> u8 {
++        match self {
++            Self::Left => BUTTON_LEFT,
++            Self::Right => BUTTON_RIGHT,
++            Self::Middle => BUTTON_MIDDLE,
++            Self::Back => BUTTON_BACK,
++            Self::Forward => BUTTON_FORWARD,
++        }
++    }
++
++    fn mask(self) -> u32 {
++        1 << self.slot()
++    }
++
++    /// A button this build forwards, from its evdev code.
++    pub(super) fn from_evdev(code: u32) -> Option<Self> {
++        match code {
++            BTN_LEFT_CODE => Some(Self::Left),
++            BTN_RIGHT_CODE => Some(Self::Right),
++            BTN_MIDDLE_CODE => Some(Self::Middle),
++            BTN_SIDE_CODE => Some(Self::Back),
++            BTN_EXTRA_CODE => Some(Self::Forward),
++            _ => None,
++        }
++    }
++}
++
++/// One mouse sample the presenter must deliver to `object`.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) struct Report {
++    /// The Android task the sample belongs to.
++    pub object: TaskObjectId,
++    /// Buttons held after this sample, as `1 << slot`.
++    pub buttons: u32,
++    /// The slot whose state changed, or `BUTTON_NONE` for motion.
++    pub button: u8,
++    /// Task-local position in signed 16.16 fixed point.
++    pub position_fixed: (i32, i32),
++    /// Relative motion in signed 16.16 fixed point when `flags` says so.
++    pub delta_fixed: (i32, i32),
++    /// `POINTER_*` flags of this sample.
++    pub flags: u8,
++}
++
++impl Report {
++    pub(super) fn event(self) -> InputEvent {
++        InputEvent::Pointer {
++            x_fixed: self.position_fixed.0,
++            y_fixed: self.position_fixed.1,
++            dx_fixed: self.delta_fixed.0,
++            dy_fixed: self.delta_fixed.1,
++            buttons: self.buttons,
++            button: self.button,
++            flags: self.flags,
++        }
++    }
++}
++
++/// Hover, button and capture state of the one host pointer.
++#[derive(Default)]
++pub(super) struct Mouse {
++    /// The task the pointer is over, while it is over one.
++    hovered: Option<TaskObjectId>,
++    /// The task that receives motion: the hovered task, or the one that was
++    /// pressed and keeps the implicit grab until its last button is released.
++    owner: Option<TaskObjectId>,
++    /// Buttons currently held, as `1 << slot`.
++    buttons: u32,
++    /// The task holding pointer capture, if an Android app asked for it.
++    captured: Option<TaskObjectId>,
++    /// Last reported task-local position, kept across leaves for a sample
++    /// stamped after the pointer left.
++    position_fixed: (i32, i32),
++}
++
++impl Mouse {
++    #[cfg(test)]
++    pub(super) fn buttons(&self) -> u32 {
++        self.buttons
++    }
++
++    pub(super) fn captured(&self) -> Option<TaskObjectId> {
++        self.captured
++    }
++
++    /// Last reported task-local position.
++    pub(super) fn position_fixed(&self) -> (i32, i32) {
++        self.position_fixed
++    }
++
++    /// Whether `object` holds any part of the mouse: hover, grab, or capture.
++    pub(super) fn owns(&self, object: TaskObjectId) -> bool {
++        self.owner == Some(object)
++            || self.captured == Some(object)
++            || self.hovered == Some(object)
++    }
++
++    /// The pointer entered or moved within `object`, or left every window.
++    ///
++    /// A press keeps the implicit grab on its task, so dragging a selection out
++    /// of the window keeps working; a hover exit is reported to the task that
++    /// had the pointer so Android sends `ACTION_HOVER_EXIT` and stops drawing a
++    /// hotspot.
++    pub(super) fn motion(
++        &mut self,
++        object: Option<TaskObjectId>,
++        position_fixed: (i32, i32),
++    ) -> Option<Report> {
++        if self.captured.is_some() {
++            // A captured pointer moves in deltas only; absolute motion would
++            // fight the app's own camera.
++            return None;
++        }
++        self.hovered = object;
++        if let Some(object) = object {
++            self.position_fixed = position_fixed;
++            // Taking the pointer back from another task ends any stale grab.
++            self.owner = Some(object);
++            return Some(self.report(object, BUTTON_NONE, 0));
++        }
++        let owner = self.owner?;
++        if self.buttons == 0 {
++            // Leaving with nothing held ends the pointer's hold on the task;
++            // one exit is reported, not one per dispatch with no pointer.
++            self.owner = None;
++        }
++        Some(self.report(owner, BUTTON_NONE, POINTER_ABSENT))
++    }
++
++    /// A button transition over `object`, or over the task holding capture.
++    pub(super) fn button(
++        &mut self,
++        object: Option<TaskObjectId>,
++        position_fixed: (i32, i32),
++        button: Button,
++        pressed: bool,
++    ) -> Option<Report> {
++        let object = match self.captured {
++            Some(captured) => captured,
++            None => {
++                let object = object.or(self.owner)?;
++                self.hovered = Some(object);
++                self.position_fixed = position_fixed;
++                self.owner = Some(object);
++                object
++            }
++        };
++        if pressed == (self.buttons & button.mask() != 0) {
++            return None; // A repeated press or release of the same button.
++        }
++        if pressed {
++            self.buttons |= button.mask();
++        } else {
++            self.buttons &= !button.mask();
++            if self.buttons == 0 && self.captured.is_none() {
++                self.owner = self.hovered;
++            }
++        }
++        Some(self.report(object, button.slot(), 0))
++    }
++
++    /// Relative motion from the Wayland relative-pointer protocol, in task
++    /// pixels. Only a captured pointer reports it.
++    pub(super) fn relative(&mut self, delta_fixed: (i32, i32)) -> Option<Report> {
++        let object = self.captured?;
++        if delta_fixed == (0, 0) {
++            return None;
++        }
++        self.position_fixed = (
++            self.position_fixed.0.saturating_add(delta_fixed.0),
++            self.position_fixed.1.saturating_add(delta_fixed.1),
++        );
++        // The deltas are the sample: a captured pointer is read through
++        // AXIS_RELATIVE_X/Y, not through a position.
++        Some(Report {
++            object,
++            buttons: self.buttons,
++            button: BUTTON_NONE,
++            position_fixed: self.position_fixed,
++            delta_fixed,
++            flags: POINTER_RELATIVE | POINTER_CAPTURED,
++        })
++    }
++
++    /// The app now reads relative motion; absolute samples stop.
++    pub(super) fn capture(&mut self, object: TaskObjectId, position_fixed: (i32, i32)) {
++        self.captured = Some(object);
++        self.hovered = Some(object);
++        self.owner = Some(object);
++        self.position_fixed = position_fixed;
++    }
++
++    /// Capture ended: the app's window closed, lost focus, or it released the
++    /// pointer itself.
++    pub(super) fn release_capture(&mut self) {
++        self.captured = None;
++    }
++
++    /// Forget every button and the capture: focus moved to another Android
++    /// task, the seat changed, or the presenter is shutting down. The returned
++    /// samples release each held button on Android so none stays stuck, and
++    /// they are sent before the capture record stops the host pointer.
++    pub(super) fn clear(&mut self) -> Vec<Report> {
++        let Some(owner) = self.owner else {
++            self.buttons = 0;
++            self.captured = None;
++            self.hovered = None;
++            return Vec::new();
++        };
++        let held: Vec<Button> = [
++            Button::Left,
++            Button::Right,
++            Button::Middle,
++            Button::Back,
++            Button::Forward,
++        ]
++        .into_iter()
++        .filter(|button| self.buttons & button.mask() != 0)
++        .collect();
++        self.buttons = 0;
++        self.captured = None;
++        self.hovered = None;
++        let flags = 0;
++        let reports = held
++            .into_iter()
++            .map(|button| Report {
++                object: owner,
++                buttons: 0,
++                button: button.slot(),
++                position_fixed: self.position_fixed,
++                delta_fixed: (0, 0),
++                flags,
++            })
++            .collect();
++        self.owner = None;
++        reports
++    }
++
++    fn report(&self, object: TaskObjectId, button: u8, extra: u8) -> Report {
++        let captured = if self.captured == Some(object) {
++            POINTER_CAPTURED
++        } else {
++            0
++        };
++        Report {
++            object,
++            buttons: self.buttons,
++            button,
++            position_fixed: self.position_fixed,
++            delta_fixed: (0, 0),
++            flags: extra | captured,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use droidloom_input_protocol::POINTER_KNOWN_FLAGS;
++
++    const TASK: TaskObjectId = TaskObjectId(7);
++    const OTHER: TaskObjectId = TaskObjectId(8);
++
++    fn position(x: i32, y: i32) -> (i32, i32) {
++        (x << 16, y << 16)
++    }
++
++    fn sample(report: Report) -> (TaskObjectId, u32, u8, u8) {
++        (report.object, report.buttons, report.button, report.flags)
++    }
++
++    #[test]
++    fn absolute_motion_needs_no_pressed_button() {
++        let mut mouse = Mouse::default();
++        let first = mouse.motion(Some(TASK), position(10, 20)).unwrap();
++        assert_eq!(sample(first), (TASK, 0, BUTTON_NONE, 0));
++        assert_eq!(first.position_fixed, position(10, 20));
++        let second = mouse.motion(Some(TASK), position(11, 21)).unwrap();
++        assert_eq!(sample(second), (TASK, 0, BUTTON_NONE, 0));
++        assert_eq!(second.position_fixed, position(11, 21));
++        assert_eq!(mouse.buttons(), 0);
++        // Leaving with no button is a hover exit for the task that had it.
++        let gone = mouse.motion(None, position(0, 0)).unwrap();
++        assert_eq!(sample(gone), (TASK, 0, BUTTON_NONE, POINTER_ABSENT));
++        assert!(mouse.motion(None, position(0, 0)).is_none());
++    }
++
++    #[test]
++    fn left_and_right_clicks_report_their_own_slots() {
++        let mut mouse = Mouse::default();
++        mouse.motion(Some(TASK), position(4, 5));
++        let left = mouse
++            .button(Some(TASK), position(4, 5), Button::Left, true)
++            .unwrap();
++        assert_eq!(sample(left), (TASK, 1 << BUTTON_LEFT, BUTTON_LEFT, 0));
++        // A second press while the first is held keeps both bits.
++        let right = mouse
++            .button(Some(TASK), position(4, 5), Button::Right, true)
++            .unwrap();
++        assert_eq!(
++            sample(right),
++            (TASK, 1 << BUTTON_LEFT | 1 << BUTTON_RIGHT, BUTTON_RIGHT, 0)
++        );
++        assert!(
++            mouse
++                .button(Some(TASK), position(4, 5), Button::Right, true)
++                .is_none()
++        );
++        let left_up = mouse
++            .button(Some(TASK), position(4, 5), Button::Left, false)
++            .unwrap();
++        assert_eq!(sample(left_up), (TASK, 1 << BUTTON_RIGHT, BUTTON_LEFT, 0));
++        let right_up = mouse
++            .button(Some(TASK), position(4, 5), Button::Right, false)
++            .unwrap();
++        assert_eq!(sample(right_up), (TASK, 0, BUTTON_RIGHT, 0));
++    }
++
++    #[test]
++    fn pressing_keeps_the_implicit_grab_outside_the_window() {
++        let mut mouse = Mouse::default();
++        mouse.motion(Some(TASK), position(4, 5));
++        mouse.button(Some(TASK), position(4, 5), Button::Left, true);
++        // Dragging off the window still reaches the task that was pressed, and
++        // leaving is not a hover exit while the button is held.
++        let dragged = mouse.motion(None, position(9, 9)).unwrap();
++        assert_eq!(sample(dragged), (TASK, 1 << BUTTON_LEFT, BUTTON_NONE, POINTER_ABSENT));
++        let released = mouse
++            .button(None, position(9, 9), Button::Left, false)
++            .unwrap();
++        assert_eq!(sample(released), (TASK, 0, BUTTON_LEFT, 0));
++    }
++
++    #[test]
++    fn a_captured_pointer_moves_in_deltas_without_buttons() {
++        let mut mouse = Mouse::default();
++        mouse.motion(Some(TASK), position(30, 40));
++        mouse.capture(TASK, position(30, 40));
++        // Absolute motion is ignored while captured: the app owns the camera.
++        assert!(mouse.motion(Some(TASK), position(31, 41)).is_none());
++        let moved = mouse.relative(position(2, -3)).unwrap();
++        assert_eq!(
++            sample(moved),
++            (TASK, 0, BUTTON_NONE, POINTER_RELATIVE | POINTER_CAPTURED)
++        );
++        assert_eq!(moved.delta_fixed, position(2, -3));
++        assert_eq!(moved.position_fixed, position(32, 37));
++        // Buttons still reach the capturing task, and never another one.
++        let click = mouse
++            .button(Some(OTHER), position(0, 0), Button::Left, true)
++            .unwrap();
++        assert_eq!(click.object, TASK);
++        assert_eq!(sample(click), (TASK, 1 << BUTTON_LEFT, BUTTON_LEFT, POINTER_CAPTURED));
++        assert!(mouse.relative((0, 0)).is_none());
++    }
++
++    #[test]
++    fn releasing_capture_returns_to_absolute_motion() {
++        let mut mouse = Mouse::default();
++        mouse.motion(Some(TASK), position(30, 40));
++        mouse.capture(TASK, position(30, 40));
++        mouse.relative(position(1, 1)).unwrap();
++        mouse.release_capture();
++        assert!(mouse.relative(position(1, 1)).is_none());
++        let hover = mouse.motion(Some(TASK), position(31, 41)).unwrap();
++        assert_eq!(sample(hover), (TASK, 0, BUTTON_NONE, 0));
++    }
++
++    #[test]
++    fn focus_loss_releases_every_held_button_and_the_capture() {
++        let mut mouse = Mouse::default();
++        mouse.motion(Some(TASK), position(4, 5));
++        mouse.button(Some(TASK), position(4, 5), Button::Left, true);
++        mouse.button(Some(TASK), position(4, 5), Button::Right, true);
++        mouse.capture(TASK, position(4, 5));
++        let reports = mouse.clear();
++        assert_eq!(reports.len(), 2);
++        assert_eq!(
++            reports
++                .iter()
++                .map(|report| sample(*report))
++                .collect::<Vec<_>>(),
++            vec![
++                (TASK, 0, BUTTON_LEFT, 0),
++                (TASK, 0, BUTTON_RIGHT, 0)
++            ]
++        );
++        assert_eq!(mouse.buttons(), 0);
++        assert!(mouse.captured().is_none());
++        assert!(mouse.motion(None, position(0, 0)).is_none());
++        assert!(mouse.clear().is_empty());
++    }
++
++    #[test]
++    fn switching_tasks_never_leaks_a_held_button() {
++        let mut mouse = Mouse::default();
++        mouse.motion(Some(TASK), position(4, 5));
++        mouse.button(Some(TASK), position(4, 5), Button::Left, true);
++        mouse.capture(TASK, position(4, 5));
++        let reports = mouse.clear();
++        assert_eq!(sample(reports[0]), (TASK, 0, BUTTON_LEFT, 0));
++        // The next task starts clean: no grab, no capture, no stale hover.
++        let hover = mouse.motion(Some(OTHER), position(1, 2)).unwrap();
++        assert_eq!(sample(hover), (OTHER, 0, BUTTON_NONE, 0));
++        let press = mouse
++            .button(Some(OTHER), position(1, 2), Button::Right, true)
++            .unwrap();
++        assert_eq!(sample(press), (OTHER, 1 << BUTTON_RIGHT, BUTTON_RIGHT, 0));
++    }
++
++    #[test]
++    fn reports_carry_only_known_pointer_flags() {
++        let mut mouse = Mouse::default();
++        mouse.motion(Some(TASK), position(1, 1));
++        mouse.capture(TASK, position(1, 1));
++        let moved = mouse.relative(position(1, 0)).unwrap();
++        assert_eq!(moved.flags & !POINTER_KNOWN_FLAGS, 0);
++        assert!(matches!(moved.event(), InputEvent::Pointer { .. }));
++    }
++}
+diff --git a/graphics/droidloom-wayland/src/pointer_capture.rs b/graphics/droidloom-wayland/src/pointer_capture.rs
+new file mode 100644
+index 0000000..849deb5
+--- /dev/null
++++ b/graphics/droidloom-wayland/src/pointer_capture.rs
+@@ -0,0 +1,147 @@
++//! Wayland pointer capture for an Android app that asked for it.
++//!
++//! `zwp_pointer_constraints_v1` locks the host pointer to an Android window's
++//! surface, which keeps the compositor from moving its cursor across the
++//! desktop, and `zwp_relative_pointer_v1` reports the physical motion as
++//! deltas. Together they are how a Wayland client implements the relative
++//! mouse mode an Android game expects from the platform when it requests
++//! pointer capture. Touch input never uses either protocol.
++
++use wayland_client::globals::GlobalList;
++use wayland_client::protocol::{wl_pointer, wl_surface};
++use wayland_client::{Connection, Dispatch, QueueHandle};
++use wayland_protocols::wp::pointer_constraints::zv1::client::{
++    zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
++    zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1},
++};
++use wayland_protocols::wp::relative_pointer::zv1::client::{
++    zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
++    zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
++};
++
++use crate::App;
++
++/// The compositor's capture protocols, bound once at startup.
++#[derive(Default)]
++pub(super) struct Capture {
++    constraints: Option<ZwpPointerConstraintsV1>,
++    manager: Option<ZwpRelativePointerManagerV1>,
++    locked: Option<ZwpLockedPointerV1>,
++    relative: Option<ZwpRelativePointerV1>,
++}
++
++impl Capture {
++    pub(super) fn bind(globals: &GlobalList, qh: &QueueHandle<App>) -> Self {
++        Self {
++            constraints: globals.bind(qh, 1..=1, ()).ok(),
++            manager: globals.bind(qh, 1..=1, ()).ok(),
++            ..Self::default()
++        }
++    }
++
++    /// Follow the seat's pointer: every new pointer gets its own relative
++    /// object, as the protocol requires.
++    pub(super) fn attach(&mut self, qh: &QueueHandle<App>, pointer: &wl_pointer::WlPointer) {
++        self.detach();
++        let Some(manager) = self.manager.as_ref() else {
++            return;
++        };
++        self.relative = Some(manager.get_relative_pointer(pointer, qh, ()));
++    }
++
++    pub(super) fn detach(&mut self) {
++        if let Some(relative) = self.relative.take() {
++            relative.destroy();
++        }
++        self.disable();
++    }
++
++    /// Lock the pointer to `surface` while the app reads relative motion.
++    pub(super) fn enable(
++        &mut self,
++        qh: &QueueHandle<App>,
++        surface: &wl_surface::WlSurface,
++        pointer: &wl_pointer::WlPointer,
++    ) -> bool {
++        if self.locked.is_some() {
++            return true;
++        }
++        let Some(constraints) = self.constraints.as_ref() else {
++            return false;
++        };
++        self.locked = Some(constraints.lock_pointer(
++            surface,
++            pointer,
++            None,
++            Lifetime::Persistent,
++            qh,
++            (),
++        ));
++        true
++    }
++
++    pub(super) fn disable(&mut self) {
++        if let Some(locked) = self.locked.take() {
++            // Releasing the constraint is what restores the host cursor.
++            locked.destroy();
++        }
++    }
++
++    pub(super) fn locked(&self) -> bool {
++        self.locked.is_some()
++    }
++}
++
++impl Dispatch<ZwpPointerConstraintsV1, ()> for App {
++    fn event(
++        _state: &mut Self,
++        _proxy: &ZwpPointerConstraintsV1,
++        _event: <ZwpPointerConstraintsV1 as wayland_client::Proxy>::Event,
++        _data: &(),
++        _conn: &Connection,
++        _qh: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<ZwpLockedPointerV1, ()> for App {
++    fn event(
++        state: &mut Self,
++        _proxy: &ZwpLockedPointerV1,
++        event: zwp_locked_pointer_v1::Event,
++        _data: &(),
++        _conn: &Connection,
++        _qh: &QueueHandle<Self>,
++    ) {
++        if let zwp_locked_pointer_v1::Event::Unlocked = event {
++            state.pointer_unlocked();
++        }
++    }
++}
++
++impl Dispatch<ZwpRelativePointerManagerV1, ()> for App {
++    fn event(
++        _state: &mut Self,
++        _proxy: &ZwpRelativePointerManagerV1,
++        _event: <ZwpRelativePointerManagerV1 as wayland_client::Proxy>::Event,
++        _data: &(),
++        _conn: &Connection,
++        _qh: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<ZwpRelativePointerV1, ()> for App {
++    fn event(
++        state: &mut Self,
++        _proxy: &ZwpRelativePointerV1,
++        event: zwp_relative_pointer_v1::Event,
++        _data: &(),
++        _conn: &Connection,
++        _qh: &QueueHandle<Self>,
++    ) {
++        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
++            state.relative_motion(dx, dy);
++        }
++    }
++}
+diff --git a/graphics/droidloom-wayland/src/title_bar.rs b/graphics/droidloom-wayland/src/title_bar.rs
+index e9ef5b4..ceb23ce 100644
+--- a/graphics/droidloom-wayland/src/title_bar.rs
++++ b/graphics/droidloom-wayland/src/title_bar.rs
+@@ -165,6 +165,13 @@ impl App {
+         }
+     }
+ 
++    /// Restore the cursor after capture ends, a focus change, or a close.
++    pub(super) fn show_themed_cursor(&self, conn: &Connection) {
++        if self.title_bars.as_ref().and_then(|bars| bars.pointer.as_ref()).is_some() {
++            self.set_pointer_shape(conn, CursorIcon::Default);
++        }
++    }
++
+     fn set_pointer_shape(&self, conn: &Connection, icon: CursorIcon) {
+         if let Some(pointer) = self.title_bars.as_ref().and_then(|bars| bars.pointer.as_ref()) {
+             // A theme without the shape leaves the pointer as it is.
+diff --git a/tools/droidloom-source/src/lib.rs b/tools/droidloom-source/src/lib.rs
+index 1420048..9c50353 100644
+--- a/tools/droidloom-source/src/lib.rs
++++ b/tools/droidloom-source/src/lib.rs
+@@ -14,6 +14,7 @@ use std::fs;
+ use std::io::{self, BufReader, Write as _};
+ use std::path::{Component, Path, PathBuf};
+ use std::process::{Command, Output};
++use std::time::Duration;
+ 
+ use serde::{Deserialize, Serialize};
+ use sha2::{Digest, Sha256};
+@@ -25,6 +26,10 @@ const MAX_PROJECTS: usize = 256;
+ const MAX_LINKS: usize = 64;
+ const MAX_SPARSE_PATHS: usize = 160;
+ const OFFICIAL_REMOTE: &str = "https://android.googlesource.com/";
++/// Fixed staging name so an interrupted transfer resumes instead of restarting.
++const STAGING_DIRECTORY: &str = ".droidloom-source-staging";
++/// Attempts for one Git command before the operation reports the failure.
++const GIT_ATTEMPTS: u32 = 12;
+ 
+ /// Exact sparse-source lock selected for one milestone.
+ #[derive(Clone, Debug, Deserialize)]
+@@ -391,7 +396,7 @@ fn validate_links(lock: &SparseSourceLock, problems: &mut Vec<String>) {
+ 
+ /// Fetch, verify, link, and atomically publish one sparse source tree.
+ ///
+-/// The output must not exist. A failure before publication removes the staging
++/// The output must not exist. A failure before publication keeps the staging
+ /// directory and never exposes a partial source tree at the destination.
+ ///
+ /// # Errors
+@@ -415,16 +420,13 @@ pub fn materialize(
+         .filter(|path| !path.as_os_str().is_empty())
+         .unwrap_or_else(|| Path::new("."));
+     fs::create_dir_all(parent).map_err(|source| io_error("create output parent", source))?;
+-    let staging = Builder::new()
+-        .prefix(".droidloom-source-")
+-        .tempdir_in(parent)
++    let staging = parent.join(STAGING_DIRECTORY);
++    fs::create_dir_all(&staging)
+         .map_err(|source| io_error("create source staging directory", source))?;
+ 
+-    for project in &plan.projects {
+-        materialize_project(staging.path(), project)?;
+-    }
++    materialize_projects(&staging, &plan.projects)?;
+     for link in &plan.links {
+-        create_root_link(staging.path(), link)?;
++        create_root_link(&staging, link)?;
+     }
+ 
+     let manifest = MaterializedManifest {
+@@ -434,9 +436,9 @@ pub fn materialize(
+     };
+     let json = serde_json::to_vec_pretty(&manifest)
+         .map_err(|error| SourceError::Invalid(vec![format!("serialize manifest: {error}")]))?;
+-    fs::write(staging.path().join(".droidloom-source-manifest.json"), json)
++    fs::write(staging.join(".droidloom-source-manifest.json"), json)
+         .map_err(|source| io_error("write materialized manifest", source))?;
+-    fs::rename(staging.path(), destination)
++    fs::rename(&staging, destination)
+         .map_err(|source| io_error("publish sparse source tree atomically", source))?;
+     Ok(manifest)
+ }
+@@ -706,30 +708,81 @@ fn write_manifest_atomically(
+     Ok(())
+ }
+ 
++/// Fetch several projects at once. One connection to the mirror is slow, and
++/// separate connections do not share its limit, so the whole sync finishes
++/// in a fraction of the time the sequential loop needed.
++fn materialize_projects(root: &Path, projects: &[PlannedProject]) -> Result<(), SourceError> {
++    let workers = std::thread::available_parallelism()
++        .map(|count| count.get().saturating_sub(2).clamp(1, 4))
++        .unwrap_or(1)
++        .min(projects.len().max(1));
++    let next = std::sync::atomic::AtomicUsize::new(0);
++    let failure: std::sync::Mutex<Option<SourceError>> = std::sync::Mutex::new(None);
++    std::thread::scope(|scope| {
++        for _ in 0..workers {
++            scope.spawn(|| loop {
++                if failure.lock().map(|slot| slot.is_some()).unwrap_or(true) {
++                    break;
++                }
++                let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++                let Some(project) = projects.get(index) else {
++                    break;
++                };
++                eprintln!("Droidloom source: fetching {}", project.path.display());
++                if let Err(error) = materialize_project(root, project) {
++                    if let Ok(mut slot) = failure.lock() {
++                        slot.get_or_insert(error);
++                    }
++                    break;
++                }
++            });
++        }
++    });
++    match failure.into_inner().unwrap_or(None) {
++        Some(error) => Err(error),
++        None => Ok(()),
++    }
++}
++
+ fn materialize_project(root: &Path, project: &PlannedProject) -> Result<(), SourceError> {
+     let checkout = root.join(&project.path);
+     let parent = checkout
+         .parent()
+         .ok_or_else(|| SourceError::Invalid(vec!["project path has no parent".into()]))?;
+     fs::create_dir_all(parent).map_err(|source| io_error("create project parent", source))?;
+-    run(
+-        "git",
+-        &[
+-            OsStr::new("init"),
+-            OsStr::new("--quiet"),
+-            OsStr::new("--initial-branch=droidloom"),
+-            checkout.as_os_str(),
+-        ],
+-    )?;
+-    run_git(
+-        &checkout,
+-        &[
+-            OsStr::new("remote"),
+-            OsStr::new("add"),
+-            OsStr::new("origin"),
+-            OsStr::new(&project.url),
+-        ],
+-    )?;
++    // A killed attempt can leave Git lock files behind. The staging tree is
++    // ours alone, so no other Git command can hold them now.
++    if let Ok(entries) = fs::read_dir(checkout.join(".git")) {
++        for entry in entries.flatten() {
++            if entry.file_name().to_string_lossy().ends_with(".lock") {
++                let _ = fs::remove_file(entry.path());
++            }
++        }
++    }
++    if !reusable_checkout(&checkout, project) {
++        if checkout.exists() {
++            fs::remove_dir_all(&checkout)
++                .map_err(|source| io_error("discard unusable project checkout", source))?;
++        }
++        run(
++            "git",
++            &[
++                OsStr::new("init"),
++                OsStr::new("--quiet"),
++                OsStr::new("--initial-branch=droidloom"),
++                checkout.as_os_str(),
++            ],
++        )?;
++        run_git(
++            &checkout,
++            &[
++                OsStr::new("remote"),
++                OsStr::new("add"),
++                OsStr::new("origin"),
++                OsStr::new(&project.url),
++            ],
++        )?;
++    }
+     apply_sparse_checkout(&checkout, project)?;
+     run_git(
+         &checkout,
+@@ -763,6 +816,31 @@ fn materialize_project(root: &Path, project: &PlannedProject) -> Result<(), Sour
+     Ok(())
+ }
+ 
++/// Keeps fetched objects from an interrupted run. A checkout of the same
++/// remote that is still clean can extend its sparse set and move to the new
++/// commit, so a network failure no longer discards hours of transfer.
++fn reusable_checkout(checkout: &Path, project: &PlannedProject) -> bool {
++    if !checkout.join(".git").exists() {
++        return false;
++    }
++    let Ok(url) = run_git_output(
++        checkout,
++        &[OsStr::new("remote"), OsStr::new("get-url"), OsStr::new("origin")],
++    ) else {
++        return false;
++    };
++    if String::from_utf8_lossy(&url.stdout).trim() != project.url {
++        return false;
++    }
++    let Ok(status) = run_git_output(
++        checkout,
++        &[OsStr::new("status"), OsStr::new("--porcelain")],
++    ) else {
++        return false;
++    };
++    status.stdout.is_empty()
++}
++
+ fn apply_sparse_checkout(checkout: &Path, project: &PlannedProject) -> Result<(), SourceError> {
+     if project.sparse_paths.is_empty() {
+         return Ok(());
+@@ -859,9 +937,78 @@ fn run_git(checkout: &Path, args: &[&OsStr]) -> Result<(), SourceError> {
+ }
+ 
+ fn run_git_output(checkout: &Path, args: &[&OsStr]) -> Result<Output, SourceError> {
+-    let mut all_args = vec![OsStr::new("-C"), checkout.as_os_str()];
+-    all_args.extend_from_slice(args);
+-    run_output("git", &all_args)
++    let mut attempt = 0;
++    loop {
++        attempt += 1;
++        let mut command = Command::new("git");
++        command
++            .arg("-C")
++            .arg(checkout)
++            // A stalled mirror holds a pack open without sending bytes.
++            // Fail the transfer, then let the retry resume it. The window is
++            // wide because the route to the mirror often drops below 1 KB/s
++            // for a minute and then recovers.
++            .args(["-c", "http.lowSpeedLimit=500", "-c", "http.lowSpeedTime=600"])
++            .args(args);
++        let output = command
++            .output()
++            .map_err(|source| io_error("execute git", source))?;
++        if output.status.success() {
++            return Ok(output);
++        }
++        let stderr: String = String::from_utf8_lossy(&output.stderr)
++            .chars()
++            .take(4096)
++            .collect();
++        if attempt >= GIT_ATTEMPTS || !is_transient_git_failure(&stderr) {
++            return Err(SourceError::Command {
++                program: format!("git -C {}", checkout.display()),
++                status: output.status.to_string(),
++                stderr,
++            });
++        }
++        let delay = retry_delay(attempt);
++        eprintln!(
++            "git {args:?} failed (attempt {attempt}/{GIT_ATTEMPTS}); retrying in {delay}s: {}",
++            stderr.lines().last().unwrap_or_default()
++        );
++        std::thread::sleep(Duration::from_secs(delay));
++    }
++}
++
++/// Transport failures that a repeated Git command survives.
++fn is_transient_git_failure(stderr: &str) -> bool {
++    const MARKERS: &[&str] = &[
++        "unable to access",
++        "from promisor remote",
++        "connection reset",
++        "connection timed out",
++        "early eof",
++        "unexpected disconnect",
++        "rpc failed",
++        "remote end hung up",
++        "invalid index-pack output",
++        "empty reply from server",
++        "could not resolve host",
++        "unable to connect",
++        "index-pack failed",
++        "tls connection",
++        "502 bad gateway",
++        "503 service unavailable",
++        "504 gateway",
++    ];
++    let stderr = stderr.to_ascii_lowercase();
++    MARKERS.iter().any(|marker| stderr.contains(marker))
++}
++
++fn retry_delay(attempt: u32) -> u64 {
++    match attempt {
++        1 => 5,
++        2 => 15,
++        3 => 30,
++        4..=6 => 60,
++        _ => 180,
++    }
+ }
+ 
+ fn run(program: &str, args: &[&OsStr]) -> Result<(), SourceError> {
+@@ -1121,6 +1268,26 @@ mod tests {
+         assert!(validate_plan_extension(&initial, &contracted).is_err());
+     }
+ 
++    #[test]
++    fn transport_failures_retry_but_content_failures_do_not() {
++        for transient in [
++            "fatal: early EOF",
++            "fatal: the remote end hung up unexpectedly",
++            "fatal: could not fetch 59a02f9 from promisor remote",
++            "fatal: unable to access 'https://android.googlesource.com/platform/art/': Recv failure: Connection reset by peer",
++            "error: RPC failed; HTTP 503 curl 22",
++        ] {
++            assert!(is_transient_git_failure(transient), "{transient}");
++        }
++        for permanent in [
++            "error: patch failed: core/java/android/app/Activity.java:1",
++            "fatal: reference is not a tree: 0000000000",
++            "error: pathspec 'nope' did not match any file(s) known to git",
++        ] {
++            assert!(!is_transient_git_failure(permanent), "{permanent}");
++        }
++    }
++
+     #[test]
+     fn materialized_verification_rejects_dirty_projects() {
+         let sandbox = tempfile::tempdir().unwrap();
+diff --git a/tools/droidloom-update/src/android.rs b/tools/droidloom-update/src/android.rs
+index 8fa8f0d..599cb27 100644
+--- a/tools/droidloom-update/src/android.rs
++++ b/tools/droidloom-update/src/android.rs
+@@ -508,6 +508,10 @@ const PATCHES: &[(&str, &str)] = &[
+         "frameworks/base",
+         "android/framework/0012-droidloom-host-wake-alarms.patch",
+     ),
++    (
++        "frameworks/base",
++        "android/framework/0013-droidloom-pointer-capture.patch",
++    ),
+ ];
+ #[derive(Serialize, Deserialize)]
+ struct Original {
+diff --git a/tools/droidloom-update/src/bundle.rs b/tools/droidloom-update/src/bundle.rs
+index b8d9bd6..7c6bff7 100644
+--- a/tools/droidloom-update/src/bundle.rs
++++ b/tools/droidloom-update/src/bundle.rs
+@@ -224,7 +224,7 @@ fn compatibility(root: &Path) -> Result<(String, u16)> {
+             return fail(format!("{name} lacks direct host channels ABI 1"));
+         }
+     }
+-    let native_input_abi = b"DROIDLOOM_NATIVE_INPUT_ABI=2;";
++    let native_input_abi = b"DROIDLOOM_NATIVE_INPUT_ABI=3;";
+     for (name, data) in [
+         ("services.jar", services.as_slice()),
+         ("libinputflinger.so", policy_native.as_slice()),
+@@ -234,7 +234,7 @@ fn compatibility(root: &Path) -> Result<(String, u16)> {
+             .windows(native_input_abi.len())
+             .any(|w| w == native_input_abi)
+         {
+-            return fail(format!("{name} lacks native input ABI 2"));
++            return fail(format!("{name} lacks native input ABI 3"));
+         }
+     }
+     if input_abi(&policy_native)? != version {
+@@ -412,10 +412,10 @@ mod artifact_tests {
+         elf[4] = 2;
+         elf[5] = 1;
+         elf[18] = 62;
+-        elf.extend(format!("DROIDLOOM_FRAMEWORK_CONTROL_ABI=1;DROIDLOOM_NOTIFICATIONS_ABI=3;DROIDLOOM_INPUT_ABI={composer};DROIDLOOM_TASK_BACKEND_ABI=5;DROIDLOOM_DIRECT_INPUT_ABI=1;DROIDLOOM_NATIVE_INPUT_ABI=2;DROIDLOOM_HOST_CHANNELS_ABI=1;").bytes());
++        elf.extend(format!("DROIDLOOM_FRAMEWORK_CONTROL_ABI=1;DROIDLOOM_NOTIFICATIONS_ABI=3;DROIDLOOM_INPUT_ABI={composer};DROIDLOOM_TASK_BACKEND_ABI=5;DROIDLOOM_DIRECT_INPUT_ABI=1;DROIDLOOM_NATIVE_INPUT_ABI=3;DROIDLOOM_HOST_CHANNELS_ABI=1;").bytes());
+         write(&root.join("usr/bin/droidloom-wayland"), &elf).unwrap();
+         write(&root.join("usr/lib/droidloom/runtime/bin/android.hardware.graphics.composer3-service.droidloom"), &elf).unwrap();
+-        elf.extend(format!("DROIDLOOM_WINDOW_POLICY_ABI=1;DROIDLOOM_VULKAN_CAPABILITIES_ABI=2;DROIDLOOM_TASK_BACKEND_ABI=5;DROIDLOOM_NATIVE_INPUT_ABI=2;DROIDLOOM_INPUT_ABI={java};").bytes());
++        elf.extend(format!("DROIDLOOM_WINDOW_POLICY_ABI=1;DROIDLOOM_VULKAN_CAPABILITIES_ABI=2;DROIDLOOM_TASK_BACKEND_ABI=5;DROIDLOOM_NATIVE_INPUT_ABI=3;DROIDLOOM_INPUT_ABI={java};").bytes());
+         write(
+             &root.join("usr/lib/droidloom/runtime/lib64/libinputflinger.so"),
+             elf,
+@@ -430,7 +430,7 @@ mod artifact_tests {
+         }
+         let d = tempfile::tempdir().unwrap();
+         let payload = format!(
+-            "DROIDLOOM_FRAMEWORK_CONTROL_ABI=1;DROIDLOOM_INPUT_ABI={java};DROIDLOOM_SYSTEMUI_ABI=1;DROIDLOOM_CLIPBOARD_ABI=1;DROIDLOOM_HOST_CHANNELS_ABI=1;DROIDLOOM_NOTIFICATIONS_ABI=3;DROIDLOOM_WINDOW_POLICY_ABI=1;DROIDLOOM_VULKAN_CAPABILITIES_ABI=2;DROIDLOOM_TASK_BACKEND_ABI=5;DROIDLOOM_NATIVE_INPUT_ABI=2;Lcom/android/server/wm/DroidloomApplicationCatalog;Lcom/android/droidloom/home/HomeActivity;ro.vendor.droidloom.surfaceflinger_tasks"
++            "DROIDLOOM_FRAMEWORK_CONTROL_ABI=1;DROIDLOOM_INPUT_ABI={java};DROIDLOOM_SYSTEMUI_ABI=1;DROIDLOOM_CLIPBOARD_ABI=1;DROIDLOOM_HOST_CHANNELS_ABI=1;DROIDLOOM_NOTIFICATIONS_ABI=3;DROIDLOOM_WINDOW_POLICY_ABI=1;DROIDLOOM_VULKAN_CAPABILITIES_ABI=2;DROIDLOOM_TASK_BACKEND_ABI=5;DROIDLOOM_NATIVE_INPUT_ABI=3;Lcom/android/server/wm/DroidloomApplicationCatalog;Lcom/android/droidloom/home/HomeActivity;ro.vendor.droidloom.surfaceflinger_tasks"
+         );
+         write(
+             &d.path().join("classes.dex"),
+@@ -546,15 +546,15 @@ mod artifact_tests {
+             ),
+             (
+                 "framework/services.jar",
+-                b"DROIDLOOM_NATIVE_INPUT_ABI=2;".as_slice(),
++                b"DROIDLOOM_NATIVE_INPUT_ABI=3;".as_slice(),
+             ),
+             (
+                 "lib64/libinputflinger.so",
+-                b"DROIDLOOM_NATIVE_INPUT_ABI=2;".as_slice(),
++                b"DROIDLOOM_NATIVE_INPUT_ABI=3;".as_slice(),
+             ),
+             (
+                 "bin/android.hardware.graphics.composer3-service.droidloom",
+-                b"DROIDLOOM_NATIVE_INPUT_ABI=2;".as_slice(),
++                b"DROIDLOOM_NATIVE_INPUT_ABI=3;".as_slice(),
+             ),
+         ] {
+             let root = tempfile::tempdir().unwrap();
+diff --git a/tools/droidloom-update/src/util.rs b/tools/droidloom-update/src/util.rs
+index a54a3bd..dfd1e89 100644
+--- a/tools/droidloom-update/src/util.rs
++++ b/tools/droidloom-update/src/util.rs
+@@ -12,12 +12,92 @@ pub fn fail<T>(message: impl Into<String>) -> Result<T> {
+ }
+ pub fn run(command: &mut Command) -> Result<()> {
+     eprintln!("+ {command:?}");
++    if is_git_network(command) {
++        let out = retrying_output(command)?;
++        if !out.status.success() {
++            return fail(format!(
++                "command failed ({}): {command:?}\n{}",
++                out.status,
++                String::from_utf8_lossy(&out.stderr)
++            ));
++        }
++        std::io::stderr().write_all(&out.stderr)?;
++        return Ok(());
++    }
+     let status = command.stdin(Stdio::null()).status()?;
+     if !status.success() {
+         return fail(format!("command failed ({status}): {command:?}"));
+     }
+     Ok(())
+ }
++/// Attempts for one network Git command before the build reports the failure.
++const GIT_ATTEMPTS: u32 = 10;
++
++/// Repeat a Git transfer instead of ending a multi-hour build on one reset.
++fn is_git_network(command: &Command) -> bool {
++    command.get_program() == "git"
++        && command.get_args().any(|argument| {
++            matches!(
++                argument.to_str(),
++                Some("fetch" | "pull" | "clone" | "submodule")
++            )
++        })
++}
++
++fn retrying_output(command: &mut Command) -> Result<std::process::Output> {
++    command
++        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
++        .env("GIT_HTTP_LOW_SPEED_TIME", "120");
++    let mut attempt = 0;
++    loop {
++        attempt += 1;
++        let out = command.stdin(Stdio::null()).output()?;
++        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
++        if out.status.success()
++            || attempt >= GIT_ATTEMPTS
++            || !is_transient_git_failure(&stderr)
++        {
++            return Ok(out);
++        }
++        let delay = match attempt {
++            1 => 5,
++            2 => 15,
++            3 => 30,
++            4..=6 => 60,
++            _ => 180,
++        };
++        eprintln!(
++            "Git transport failed (attempt {attempt}/{GIT_ATTEMPTS}); retrying in {delay}s: {}",
++            stderr.lines().last().unwrap_or_default()
++        );
++        std::thread::sleep(std::time::Duration::from_secs(delay));
++    }
++}
++
++/// Transport failures that a repeated Git command survives.
++fn is_transient_git_failure(stderr: &str) -> bool {
++    const MARKERS: &[&str] = &[
++        "unable to access",
++        "from promisor remote",
++        "connection reset",
++        "connection timed out",
++        "early eof",
++        "unexpected disconnect",
++        "rpc failed",
++        "remote end hung up",
++        "invalid index-pack output",
++        "empty reply from server",
++        "could not resolve host",
++        "unable to connect",
++        "index-pack failed",
++        "tls connection",
++        "502 bad gateway",
++        "503 service unavailable",
++        "504 gateway",
++    ];
++    let stderr = stderr.to_ascii_lowercase();
++    MARKERS.iter().any(|marker| stderr.contains(marker))
++}
+ /// Bound the complete compiler process tree, including nested Ninja and JVM workers.
+ pub fn run_build(command: &mut Command) -> Result<()> {
+     if std::env::var_os("DROIDLOOM_COMPILER_CPUS_RESERVED").as_deref()
+@@ -51,7 +131,11 @@ pub fn run_build(command: &mut Command) -> Result<()> {
+     run(command)
+ }
+ pub fn output(command: &mut Command) -> Result<String> {
+-    let out = command.stdin(Stdio::null()).output()?;
++    let out = if is_git_network(command) {
++        retrying_output(command)?
++    } else {
++        command.stdin(Stdio::null()).output()?
++    };
+     if !out.status.success() {
+         return fail(format!(
+             "command failed: {command:?}\n{}",

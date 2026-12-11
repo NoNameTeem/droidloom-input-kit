@@ -1,0 +1,14 @@
+# Logs and local state
+*.log
+logs/
+state.env
+
+# Build output, if someone points the kit at a checkout inside this one
+dist/
+*.pkg.tar.zst
+*.pkg.tar.xz
+
+# Editor and desktop files
+*~
+.DS_Store
+__pycache__/

@@ -35,6 +35,24 @@ This kit makes a mouse and a keyboard behave normally in Android apps on
 It adds **no game files**, no APKs and no proprietary content. It does not check what
 program you run: it only patches Droidloom's input path.
 
+## Scope: Minecraft, through Droidloom, only
+
+This kit is made **only** for playing **Minecraft Bedrock** through **Droidloom**.
+
+- It was **not** tested with other games.
+- It was **not** tested with other Minecraft versions.
+- It was **not** tested with other emulators.
+- It was **not** tested with other launchers.
+
+Other apps may work, but this was not checked. Treat that as a limitation, not a promise.
+
+## Mostly AI generated
+
+Most of this project is **written by AI**, including the patch, the installer and this text.
+AI makes mistakes, and some of them are not obvious. Read `patches/droidloom-input.patch`
+before you use it, or ask someone who knows Rust and Android input to read it. Keep the
+rollback from [Roll back](#roll-back) ready.
+
 ## What it changes
 
 Two parts must change, because Android drops normal mouse and keyboard input for a
@@ -114,9 +132,26 @@ tail -f ~/.local/state/droidloom-input-kit/build.log
 python3 gui.py
 ```
 
-Buttons: **Install**, **Rebuild**, **Uninstall**, **Check only**. The box shows the build
-log. The password prompt for `pacman` needs a terminal, so the buttons open the installer
-in your terminal emulator. The command line works without the window.
+The window is a thin front end to `install.sh`. The command line is still the main path.
+
+The window shows a status line first:
+
+- the Droidloom checkout it found;
+- the commit of that checkout, and whether it is the tested commit;
+- whether the patch applies, is already applied, or does not fit;
+- the installed Droidloom packages.
+
+Below the status line is the log. It follows new lines by itself.
+
+Buttons: **Check**, **Install**, **Rebuild**, **Uninstall**. A button is disabled while its
+step runs and comes back when the step is over. A failure shows a red line that says which
+step failed and where the log is.
+
+The password prompt for `pacman` needs a terminal, so **Install**, **Rebuild** and
+**Uninstall** open `install.sh` in your terminal emulator. **Check** changes nothing and
+runs inside the window.
+
+If no terminal emulator is installed, the window tells you the exact command to run.
 
 ## Check that it worked
 
@@ -163,6 +198,44 @@ To remove the source changes only:
 ./install.sh --revert-patch
 ```
 
+## Performance
+
+This kit does not make the game fast. Read this before you expect high frames.
+
+**Why frames can be lower**
+
+- The game runs inside an emulator (Droidloom). The emulator itself costs work.
+- The patch adds a little work on the host for every mouse sample: it merges the
+  samples, scales them and sends them to Android.
+- Android renders the game, and the host then copies the picture to your desktop window.
+
+So weak hardware sees lower frames than the same game on a phone or on a native port.
+That is expected. It is not a bug.
+
+**Simple things that help**
+
+1. Keep the game's quality settings modest. Turn off or lower fancy graphics first.
+2. Lower the render distance. This is usually the biggest win.
+3. Close other apps while you play: browsers, video players, chat apps.
+4. Do not run a screen recorder or a stream at the same time.
+5. Give the machine free memory and free disk space.
+6. Use a smaller window if your desktop is slow at large sizes. `F11` fullscreen costs
+   more on a big screen.
+
+**About FPS Booster resource packs**
+
+An external **FPS Booster** resource pack for Minecraft Bedrock can help on weak hardware.
+
+- This kit does **not** include, bundle, download or recommend one specific pack.
+- This kit does **not** install one for you and does **not** guarantee any result.
+- A pack from a third party is your own choice and your own risk. Check where it comes
+  from before you use it.
+
+**Later versions**
+
+Later versions of this kit will try to make the host work a little lighter, so frames may
+improve a bit. No number is promised, and no date is promised.
+
 ## Troubleshooting
 
 These are problems this work hit; they may hit you too.
@@ -172,6 +245,14 @@ These are problems this work hit; they may hit you too.
   across a focus change and locks it again when the window has focus. The journal
   shows `Droidloom input: object=… paused; its window lost focus` and later
   `Droidloom input: object=… resumed; its window has focus`.
+- **Slow mouse movement does not turn the view** — fixed in `0.1.0-75`. The host used to
+  send samples smaller than one pixel, and the game dropped them. It now keeps the
+  sub-pixel rest and sends whole pixels, so slow movement still turns the view. The
+  patch in this kit still carries `0.1.0-74`; the next update of the kit will carry this.
+- **The pause menu sometimes ignores the mouse or needs several clicks** — fixed in
+  `0.1.0-75`. After `Esc` the pointer is always free, the guest always gets the absolute
+  position, and the pointer is locked again only for a real request from the game. The
+  next update of the kit will carry this.
 - **A mouse button stayed stuck after closing the game** — also fixed in `0.1.0-74`:
   a cancel now carries a current time, so the guest no longer drops it with
   `Down time went backwards`.

@@ -72,7 +72,7 @@ unless you pass `--allow-other-commit`.
 One command:
 
 ```bash
-git clone https://github.com/<your-name>/droidloom-input-kit.git
+git clone https://github.com/NoNameTeem/droidloom-input-kit.git
 cd droidloom-input-kit
 ./install.sh
 ```

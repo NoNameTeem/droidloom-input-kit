@@ -358,7 +358,7 @@ index 245b41a..9ca4ede 100644
          // A wheel or touchpad: Android's own mouse scroll, which views read
          // through onGenericMotionEvent. It is its own device, so it never
 diff --git a/android/framework/droidloom-window-policy/src/input.rs b/android/framework/droidloom-window-policy/src/input.rs
-index fdad5b6..5caaf08 100644
+index fdad5b6..3ebb5ea 100644
 --- a/android/framework/droidloom-window-policy/src/input.rs
 +++ b/android/framework/droidloom-window-policy/src/input.rs
 @@ -5,13 +5,27 @@ use droidloom_input_protocol::{Payload, Sample};
@@ -477,7 +477,7 @@ index fdad5b6..5caaf08 100644
          };
          Ok(Some(RoutedEvent { target, event }))
      }
-@@ -317,6 +391,186 @@ impl Engine {
+@@ -317,6 +391,196 @@ impl Engine {
          event
      }
  
@@ -617,14 +617,24 @@ index fdad5b6..5caaf08 100644
 +        now: u64,
 +    ) -> Event {
 +        let delta = relative.unwrap_or((0.0, 0.0));
++        let event_time = now.max(state.last_time);
++        // Android's input verifier rejects an event whose down time is older
++        // than the last time it accepted for the device. A cancel must carry a
++        // current down time, never the stale press time, or the guest drops it
++        // and a held button stays stuck.
++        let down_time = if action == 3 {
++            state.down_time.max(state.last_time)
++        } else {
++            state.down_time.min(event_time)
++        };
 +        let mut event = Event {
 +            kind: KIND_MOUSE,
 +            display: target.display,
 +            action,
 +            flags: if action == 3 { FLAG_CANCELED } else { 0 },
 +            count: i32::try_from(slots.len().max(1)).unwrap_or(1),
-+            down_time: state.down_time,
-+            event_time: now.max(state.last_time),
++            down_time,
++            event_time,
 +            buttons: android_buttons(state.buttons),
 +            // Android rejects an injected event that names an action button
 +            // unless it is a button press or release, and a rejected press
@@ -664,7 +674,7 @@ index fdad5b6..5caaf08 100644
      fn key(&mut self, sample: Sample, repeat: u16, serial: u64) -> Result<Event, &'static str> {
          let code = android_keycode(sample.code).ok_or("unsupported evdev key")?;
          let identity = (sample.task, sample.code);
-@@ -420,6 +674,37 @@ impl Engine {
+@@ -420,6 +684,37 @@ impl Engine {
                  },
              });
          }
@@ -702,7 +712,7 @@ index fdad5b6..5caaf08 100644
          self.locks.remove(&task);
          cancelled
      }
-@@ -687,6 +972,269 @@ mod tests {
+@@ -687,6 +982,269 @@ mod tests {
          );
      }
  
@@ -2367,7 +2377,7 @@ index 349d120..24ea09f 100644
      fn scroll_is_scaled_to_buffer_pixels_and_keeps_its_notches() {
          let (mut input, receiver) = connected();
 diff --git a/graphics/droidloom-wayland/src/main.rs b/graphics/droidloom-wayland/src/main.rs
-index b1a7d35..d9901c0 100644
+index b1a7d35..03d2803 100644
 --- a/graphics/droidloom-wayland/src/main.rs
 +++ b/graphics/droidloom-wayland/src/main.rs
 @@ -3,6 +3,7 @@
@@ -2469,7 +2479,7 @@ index b1a7d35..d9901c0 100644
      touch_contacts: BTreeMap<i32, Contact>,
      // Touch and mouse share Android's injected pointer device; keys are separate.
      motion_times: input_time::Stream,
-@@ -506,6 +533,10 @@ struct App {
+@@ -506,6 +533,16 @@ struct App {
      next_buffer_id: u64,
      next_input_serial: u64,
      direct_input: input::DirectInput,
@@ -2477,10 +2487,16 @@ index b1a7d35..d9901c0 100644
 +    /// its window changes state, and the host may still be binding that
 +    /// window; keep the request and retry it every turn.
 +    pending_capture: Option<(u64, u64)>,
++    /// Android's last capture request while it is enabled. A lost focus, an
++    /// Alt-Tab, another window or a fullscreen change must not forget it: the
++    /// pointer is locked again as soon as the window has focus.
++    guest_capture: Option<(u64, u64)>,
++    /// Whether input is paused because the window lost the keyboard focus.
++    input_paused: bool,
      socket_path: PathBuf,
      fatal: Option<String>,
  }
-@@ -1282,6 +1313,7 @@ impl App {
+@@ -1282,6 +1319,7 @@ impl App {
                  immersive: false,
                  phone: self.window_policy.is_mobile(),
                  fullscreen: false,
@@ -2488,7 +2504,7 @@ index b1a7d35..d9901c0 100644
                  keyboard_inset,
                  keyboard_logical: 0,
                  keyboard_sent: None,
-@@ -2044,6 +2076,7 @@ impl App {
+@@ -2044,6 +2082,7 @@ impl App {
  
      fn remove_task(&mut self, object: TaskObjectId) {
          self.retire_feedback(object, frame_timeline::Terminal::Epoch);
@@ -2496,7 +2512,7 @@ index b1a7d35..d9901c0 100644
          self.retire_contacts(Some(object));
          self.task_work.remove(object);
          self.activation.remove(object);
-@@ -2311,7 +2344,7 @@ impl App {
+@@ -2311,7 +2350,7 @@ impl App {
                  {
                      eprintln!("Droidloom graphics: fallback targets allocated on demand");
                  }
@@ -2505,7 +2521,7 @@ index b1a7d35..d9901c0 100644
                  self.publish_display_power()?;
              }
              EndpointAction::TimelinesBound { .. }
-@@ -2465,16 +2498,12 @@ impl App {
+@@ -2465,16 +2504,12 @@ impl App {
              self.remove_task(object);
          }
          self.focused = None;
@@ -2524,7 +2540,7 @@ index b1a7d35..d9901c0 100644
      }
  
      fn retire_contacts(&mut self, object: Option<TaskObjectId>) {
-@@ -2493,13 +2522,11 @@ impl App {
+@@ -2493,13 +2528,11 @@ impl App {
                      }
                  }
              }
@@ -2542,7 +2558,7 @@ index b1a7d35..d9901c0 100644
                  && !self.clipboard_inputs.iter().any(|(owner, event, _)| {
                      *owner == object && matches!(event, InputEvent::Touch { .. })
                  })
-@@ -2525,7 +2552,6 @@ impl App {
+@@ -2525,7 +2558,6 @@ impl App {
              }
          } else if self.endpoint.is_some() {
              let mut contacts: Vec<_> = self.touch_contacts.values().copied().collect();
@@ -2550,7 +2566,7 @@ index b1a7d35..d9901c0 100644
              // Legacy policy groups by task. Every route needs retirement.
              contacts.sort_by_key(|contact| contact.object);
              contacts.dedup_by_key(|contact| contact.object);
-@@ -2602,6 +2628,258 @@ impl App {
+@@ -2602,6 +2634,275 @@ impl App {
          }
      }
  
@@ -2635,9 +2651,16 @@ index b1a7d35..d9901c0 100644
 +        self.mouse.release_capture();
 +        self.pointer_capture.disable();
 +        self.show_cursor();
-+        // The user took the pointer back, as Escape does. Do not lock it again
-+        // for a request that is still waiting; Android asks again on focus.
-+        self.pending_capture = None;
++        if self.focused.is_none() {
++            // A focus change took the pointer back. Android still wants it, so
++            // keep its request: the next focused turn locks it again, with no
++            // click from the player.
++            self.pending_capture = self.guest_capture;
++        } else {
++            // The user took the pointer back, as Escape does. Android asks
++            // again when it wants it.
++            self.pending_capture = None;
++        }
 +        eprintln!("Droidloom pointer capture: the compositor released the pointer");
 +    }
 +
@@ -2701,6 +2724,7 @@ index b1a7d35..d9901c0 100644
 +        enabled: bool,
 +    ) {
 +        if !enabled {
++            self.guest_capture = None;
 +            if self.mouse.captured().is_none() && !self.pointer_capture.locked() {
 +                // Nothing holds the pointer: a repeated release costs nothing.
 +                self.pending_capture = None;
@@ -2714,6 +2738,9 @@ index b1a7d35..d9901c0 100644
 +            self.show_cursor();
 +            return;
 +        }
++        // Remember the request before the lock is tried, so a focus loss or a
++        // compositor release can restore it later.
++        self.guest_capture = Some((task, incarnation));
 +        if self.mouse.captured().is_some() && self.pointer_capture.locked() {
 +            // Android re-asserts the capture when its window changes state.
 +            // The pointer is already locked, so do not lock it or move the
@@ -2724,6 +2751,12 @@ index b1a7d35..d9901c0 100644
 +        match self.lock_pointer(qh, task, incarnation) {
 +            Ok(()) => self.pending_capture = None,
 +            Err(reason) => {
++                if reason == "no window routes that task" {
++                    // The app is gone; there is nothing to restore.
++                    self.pending_capture = None;
++                    self.guest_capture = None;
++                    return;
++                }
 +                if self.pending_capture != Some((task, incarnation)) {
 +                    eprintln!("Droidloom pointer capture: task={task} waits: {reason}");
 +                }
@@ -2809,7 +2842,7 @@ index b1a7d35..d9901c0 100644
      /// Send one event stamped with its hardware time on the shared monotonic clock.
      fn send_input(
          &mut self,
-@@ -2681,7 +2959,8 @@ impl App {
+@@ -2681,7 +2982,8 @@ impl App {
          Ok(true)
      }
  
@@ -2819,7 +2852,7 @@ index b1a7d35..d9901c0 100644
          for change in self.controllers.take() {
              let result = match change {
                  controllers::Change::Added(id, fd) => self.direct_input.add_controller(id, fd),
-@@ -2703,13 +2982,28 @@ impl App {
+@@ -2703,13 +3005,28 @@ impl App {
          if let Err(error) = self.direct_input.flush() {
              eprintln!("Droidloom input: {error}");
          }
@@ -2848,17 +2881,71 @@ index b1a7d35..d9901c0 100644
          }
          if let Some(endpoint) = self
              .endpoint
-@@ -2831,6 +3125,9 @@ impl App {
+@@ -2831,6 +3148,10 @@ impl App {
          if self.focused == object {
              return Ok(());
          }
++        let previous_focus = self.focused;
 +        // Input never follows the user to another Android task: held buttons
 +        // and a capture belong to the window that had them.
 +        self.clear_mouse_input();
          if let Some(previous) = self.focused
              && let Some(task) = self.tasks.get_mut(&previous)
          {
-@@ -3572,6 +3869,7 @@ impl SeatHandler for App {
+@@ -2849,9 +3170,52 @@ impl App {
+                 endpoint.send_visibility(object, task.visibility(), true)?;
+             }
+         }
++        if object.is_none()
++            && let Some(previous) = previous_focus
++        {
++            self.pause_input(previous);
++        }
++        if let Some(object) = object {
++            self.resume_input(object);
++            // The player clicked nothing: Android still wants the pointer, so
++            // lock it again now that the window has focus.
++            if let Some((task, incarnation)) = self.guest_capture
++                && self.tasks.get(&object).and_then(|task| task.input_route).is_some_and(
++                    |route| route.task == task && route.incarnation == incarnation,
++                )
++                && !(self.mouse.captured().is_some() && self.pointer_capture.locked())
++            {
++                self.pending_capture = Some((task, incarnation));
++            }
++        }
+         Ok(())
+     }
+ 
++    /// One line when the desktop takes the keyboard away: the game keeps
++    /// running but no key and no pointer sample reaches it.
++    fn pause_input(&mut self, object: TaskObjectId) {
++        if self.input_paused {
++            return;
++        }
++        self.input_paused = true;
++        eprintln!(
++            "Droidloom input: object={} paused; its window lost focus",
++            object.0
++        );
++    }
++
++    /// One line when focus comes back and input flows again.
++    fn resume_input(&mut self, object: TaskObjectId) {
++        if !self.input_paused {
++            return;
++        }
++        self.input_paused = false;
++        eprintln!(
++            "Droidloom input: object={} resumed; its window has focus",
++            object.0
++        );
++    }
++
+     fn fixed_position(&self, object: TaskObjectId, position: (f64, f64)) -> (i32, i32) {
+         let Some(task) = self.tasks.get(&object) else {
+             return (0, 0);
+@@ -3572,6 +3936,7 @@ impl SeatHandler for App {
                  .open_pointer(qh, &seat)
                  .map(|pointer| {
                      self.input_timestamps.pointer(&pointer, qh);
@@ -2866,7 +2953,7 @@ index b1a7d35..d9901c0 100644
                      self.pointer = Some(pointer);
                  })
                  .map_err(|error| error.to_string()),
-@@ -3620,9 +3918,12 @@ impl SeatHandler for App {
+@@ -3620,9 +3985,12 @@ impl SeatHandler for App {
                      })
                      .is_some_and(|data| data.seat() == &seat) =>
              {
@@ -2879,7 +2966,7 @@ index b1a7d35..d9901c0 100644
                  self.forget_title_bar_pointer();
              }
              Capability::Touch
-@@ -3702,6 +4003,12 @@ impl KeyboardHandler for App {
+@@ -3702,6 +4070,12 @@ impl KeyboardHandler for App {
          {
              self.activation.input(serial, data.seat(), surface);
          }
@@ -2892,7 +2979,7 @@ index b1a7d35..d9901c0 100644
          if let Some(object) = self.focused
              && let Err(error) = self
                  .input_time(input_time::Device::Keyboard, event.time)
-@@ -3758,6 +4065,11 @@ impl KeyboardHandler for App {
+@@ -3758,6 +4132,11 @@ impl KeyboardHandler for App {
          event: KeyEvent,
      ) {
          self.clipboard.serial(serial);
@@ -2904,7 +2991,7 @@ index b1a7d35..d9901c0 100644
          if let Some(object) = self.focused
              && let Err(error) = self
                  .input_time(input_time::Device::Keyboard, event.time)
-@@ -3777,6 +4089,7 @@ impl KeyboardHandler for App {
+@@ -3777,6 +4156,7 @@ impl KeyboardHandler for App {
          }
      }
  
@@ -2912,7 +2999,7 @@ index b1a7d35..d9901c0 100644
      fn update_modifiers(
          &mut self,
          _conn: &Connection,
-@@ -3834,6 +4147,7 @@ impl PointerHandler for App {
+@@ -3834,6 +4214,7 @@ impl PointerHandler for App {
          let (mut vertical, mut horizontal) = (scroll::Axis::default(), scroll::Axis::default());
          let mut scroll_time = 0;
          for event in events {
@@ -2920,7 +3007,7 @@ index b1a7d35..d9901c0 100644
              if let PointerEventKind::Press { serial, .. } = event.kind
                  && let Some(data) =
                      _pointer.data::<smithay_client_toolkit::seat::pointer::PointerData>()
-@@ -3845,76 +4159,51 @@ impl PointerHandler for App {
+@@ -3845,76 +4226,51 @@ impl PointerHandler for App {
              {
                  self.clipboard.serial(serial);
              }
@@ -3029,7 +3116,7 @@ index b1a7d35..d9901c0 100644
                      }
                  }
                  PointerEventKind::Axis {
-@@ -4277,7 +4566,15 @@ fn run() -> Result<(), PresenterError> {
+@@ -4277,7 +4633,15 @@ fn run() -> Result<(), PresenterError> {
          pointer: None,
          touch: None,
          focused: None,
@@ -3046,15 +3133,17 @@ index b1a7d35..d9901c0 100644
          touch_contacts: BTreeMap::new(),
          motion_times: input_time::Stream::default(),
          key_times: input_time::Stream::default(),
-@@ -4285,6 +4582,7 @@ fn run() -> Result<(), PresenterError> {
+@@ -4285,6 +4649,9 @@ fn run() -> Result<(), PresenterError> {
          next_buffer_id: 0,
          next_input_serial: 0,
          direct_input: input::DirectInput::default(),
 +        pending_capture: None,
++        guest_capture: None,
++        input_paused: false,
          socket_path,
          fatal: None,
      };
-@@ -4319,7 +4617,7 @@ fn run_presenter_loop(
+@@ -4319,7 +4686,7 @@ fn run_presenter_loop(
          app.drain_endpoint(&qh)?;
          app.refresh_frame_timelines(&qh)?;
          app.flush_timeline_frames(&qh)?;
@@ -3063,7 +3152,7 @@ index b1a7d35..d9901c0 100644
          app.pump_content_threads();
          app.drain_layers(&qh, &mut layer_tasks)?;
          app.pump_text_input();
-@@ -4890,7 +5188,7 @@ mod tests {
+@@ -4890,7 +5257,7 @@ mod tests {
      }
  
      #[test]
@@ -3072,7 +3161,7 @@ index b1a7d35..d9901c0 100644
          let first = Contact {
              object: TaskObjectId(1),
              pointer_id: 0,
-@@ -4901,11 +5199,6 @@ mod tests {
+@@ -4901,11 +5268,6 @@ mod tests {
              pointer_id: 1,
              ..first
          };
@@ -3084,7 +3173,7 @@ index b1a7d35..d9901c0 100644
          let mut touches = BTreeMap::from([(0, first), (1, second)]);
          let key = InputEvent::Key {
              action: KeyAction::Down,
-@@ -4915,20 +5208,17 @@ mod tests {
+@@ -4915,20 +5277,17 @@ mod tests {
          let mut deferred = VecDeque::from([
              (first.object, first.event(TouchAction::Down), 1),
              (second.object, second.event(TouchAction::Motion), 2),

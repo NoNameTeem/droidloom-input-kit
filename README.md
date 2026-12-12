@@ -26,6 +26,11 @@ This kit makes a mouse and a keyboard behave normally in Android apps on
 - **Less stutter** — relative motion is merged into one event per frame instead of one
   event per mouse sample.
 - **Keyboard** — keys arrive as real key events, together with the mouse.
+- **Input recovery** — when another window takes the focus (Alt-Tab, a file dialog, a
+  notification, fullscreen), the pointer locks again by itself when you come back. No
+  click is needed, and `Esc` still frees the mouse.
+- **No stuck button** — at the end of a session a held button is cancelled with a
+  current time, so Android accepts the cancel instead of rejecting it.
 
 It adds **no game files**, no APKs and no proprietary content. It does not check what
 program you run: it only patches Droidloom's input path.
@@ -63,7 +68,7 @@ The kit is one unified diff: `patches/droidloom-input.patch`.
 - The build downloads Android source from public mirrors. A slow or flaky mirror makes the
   build slower; the installer retries on network errors.
 
-**Tested against:** Droidloom `0.1.0-71`, source commit
+**Tested against:** Droidloom `0.1.0-74`, source commit
 `708779dbbbc729502261c829978820ca839e6c52`. The installer refuses a different commit
 unless you pass `--allow-other-commit`.
 
@@ -162,6 +167,14 @@ To remove the source changes only:
 
 These are problems this work hit; they may hit you too.
 
+- **Input stopped after another window took the focus, then worked again by itself** —
+  this is the symptom that `0.1.0-74` fixes. The host keeps Android's pointer request
+  across a focus change and locks it again when the window has focus. The journal
+  shows `Droidloom input: object=… paused; its window lost focus` and later
+  `Droidloom input: object=… resumed; its window has focus`.
+- **A mouse button stayed stuck after closing the game** — also fixed in `0.1.0-74`:
+  a cancel now carries a current time, so the guest no longer drops it with
+  `Down time went backwards`.
 - **"the patch does not apply"** — the checkout is at another commit, or the patch is
   already applied. Check `git -C <checkout> rev-parse --short HEAD`; it must be `708779d`.
   Use a clean checkout at that commit, or `--rebuild` if the patch is already in.

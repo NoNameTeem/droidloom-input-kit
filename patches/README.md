@@ -3,7 +3,7 @@
 `droidloom-input.patch` is one unified diff for the Droidloom source checkout.
 
 Base: Droidloom commit `708779dbbbc729502261c829978820ca839e6c52`
-(tested as packages `0.1.0-71`).
+(tested as packages `0.1.0-74`).
 
 What is inside, by area:
 
@@ -19,6 +19,10 @@ What is inside, by area:
   side that lets an app lock the pointer.
 - `android/framework/droidloom-window-policy/` (Rust, JNI, Java) — routed input, key events,
   capture state and the app-token injection.
+- Input reliability (`0.1.0-74`): the host keeps Android's capture request across a focus
+  change and locks again on focus, `Esc` still frees the mouse, one log line marks the
+  pause and the resume, and an injected cancel carries a current, monotonic time so
+  Android never rejects it with `Down time went backwards` (no stuck button).
 - `tools/droidloom-source/`, `tools/droidloom-update/` — resumable source staging and
   parallel fetch, so a slow mirror does not restart the build.
 

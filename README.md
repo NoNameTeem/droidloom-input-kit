@@ -35,6 +35,16 @@ This kit makes a mouse and a keyboard behave normally in Android apps on
 It adds **no game files**, no APKs and no proprietary content. It does not check what
 program you run: it only patches Droidloom's input path.
 
+## What changed in this release (0.1.0-79)
+
+- **`Esc` pause menu fixed.** The mouse moves over the menu items and clicks them with no
+  button held. The host keeps the pointer free until the compositor really locks it.
+- **The FPS counter counts real frames.** It counts the frames the compositor reports as
+  shown, so the green number at the top left matches the screen. It is on for Minecraft;
+  set `DROIDLOOM_FPS=0`, or create `$XDG_RUNTIME_DIR/droidloom-fps-off`, to hide it.
+- **The input path costs less.** No allocation per input event, one motion sample per
+  frame, and the guest is woken at most once per frame.
+
 ## Scope: Minecraft, through Droidloom, only
 
 This kit is made **only** for playing **Minecraft Bedrock** through **Droidloom**.
@@ -86,7 +96,7 @@ The kit is one unified diff: `patches/droidloom-input.patch`.
 - The build downloads Android source from public mirrors. A slow or flaky mirror makes the
   build slower; the installer retries on network errors.
 
-**Tested against:** Droidloom `0.1.0-74`, source commit
+**Tested against:** Droidloom `0.1.0-79`, source commit
 `708779dbbbc729502261c829978820ca839e6c52`. The installer refuses a different commit
 unless you pass `--allow-other-commit`.
 
@@ -202,6 +212,15 @@ To remove the source changes only:
 
 This kit does not make the game fast. Read this before you expect high frames.
 
+**What was measured**
+
+- Tested version: Droidloom `0.1.0-79`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
+  RTX 3050, with Minecraft Bedrock through Droidloom.
+- In that one test session the counter showed 60 to 170 frames per second, depending on
+  what was on the screen. This is one machine and one game. Do not expect the same number.
+- **Not tested:** other games, other Minecraft editions (Java, Education), and other
+  emulators or simulators.
+
 **Why frames can be lower**
 
 - The game runs inside an emulator (Droidloom). The emulator itself costs work.
@@ -247,12 +266,11 @@ These are problems this work hit; they may hit you too.
   `Droidloom input: object=… resumed; its window has focus`.
 - **Slow mouse movement does not turn the view** — fixed in `0.1.0-75`. The host used to
   send samples smaller than one pixel, and the game dropped them. It now keeps the
-  sub-pixel rest and sends whole pixels, so slow movement still turns the view. The
-  patch in this kit still carries `0.1.0-74`; the next update of the kit will carry this.
-- **The pause menu sometimes ignores the mouse or needs several clicks** — fixed in
-  `0.1.0-75`. After `Esc` the pointer is always free, the guest always gets the absolute
-  position, and the pointer is locked again only for a real request from the game. The
-  next update of the kit will carry this.
+  sub-pixel rest and sends whole pixels, so slow movement still turns the view.
+- **The pause menu ignores the mouse, or needs a button held** — fixed in `0.1.0-79`.
+  After `Esc` the pointer is always free, the guest always gets the absolute position,
+  and the pointer is locked again only for a real request from the game that the
+  compositor confirms.
 - **A mouse button stayed stuck after closing the game** — also fixed in `0.1.0-74`:
   a cancel now carries a current time, so the guest no longer drops it with
   `Down time went backwards`.

@@ -3,13 +3,14 @@
 `droidloom-input.patch` is one unified diff for the Droidloom source checkout.
 
 Base: Droidloom commit `708779dbbbc729502261c829978820ca839e6c52`
-(tested as packages `0.1.0-74`).
+(tested as packages `0.1.0-79`).
 
 What is inside, by area:
 
 - `graphics/droidloom-wayland/` — pointer capture, relative motion merging, hidden cursor
   with restore, absolute hover, buttons, wheel, keys, `F11` fullscreen, and the new
-  `capture_cursor.rs`, `mouse.rs`, `pointer_capture.rs`.
+  `capture_cursor.rs`, `mouse.rs`, `pointer_capture.rs`, `relative.rs`, `diag.rs`,
+  `overlay.rs`.
 - `graphics/droidloom-input-protocol/`, `graphics/droidloom-denial-protocol/` — the records
   the host and the guest exchange.
 - `android/inputflinger/0004-droidloom-native-input.patch` — the transaction range now
@@ -23,11 +24,17 @@ What is inside, by area:
   change and locks again on focus, `Esc` still frees the mouse, one log line marks the
   pause and the resume, and an injected cancel carries a current, monotonic time so
   Android never rejects it with `Down time went backwards` (no stuck button).
+- `0.1.0-79`: a capture starts only when the compositor confirms the lock, so between
+  `Esc` and a new request the guest takes absolute motion and clicks — the pause menu
+  works with no button held. The frame counter counts the frames the compositor reports
+  as shown. Input work per event is smaller: no allocation per event, one motion sample
+  per frame, guest woken at most once per frame.
 - `tools/droidloom-source/`, `tools/droidloom-update/` — resumable source staging and
   parallel fetch, so a slow mirror does not restart the build.
 
-Deliberately **not** included: the sprint toggle, the frame counter and their overlay. They
-are not part of this result.
+The sprint toggle is in this patch but starts **off** for every app, so it never changes
+input. The frame counter is in this patch and starts **on** for Minecraft only; hide it with
+`DROIDLOOM_FPS=0` or the marker `$XDG_RUNTIME_DIR/droidloom-fps-off`.
 
 Apply with:
 

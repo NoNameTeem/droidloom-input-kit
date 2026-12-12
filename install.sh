@@ -8,7 +8,7 @@ set -euo pipefail
 KIT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PATCH="$KIT_DIR/patches/droidloom-input.patch"
 PIN_COMMIT=708779dbbbc729502261c829978820ca839e6c52
-PIN_LABEL="Droidloom 0.1.0-71 source (commit ${PIN_COMMIT:0:7})"
+PIN_LABEL="Droidloom source at commit ${PIN_COMMIT:0:7} (tested as 0.1.0-79)"
 MIN_DISK_GB=20
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/droidloom-input-kit"
 LOG="$STATE_DIR/build.log"

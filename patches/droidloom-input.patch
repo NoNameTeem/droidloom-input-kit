@@ -30,6 +30,48 @@ index d43cf5c..a2b23e1 100644
   "wayland-protocols",
   "wayland-protocols-wlr",
   "wayland-scanner",
+diff --git a/android/framework/0013-droidloom-pointer-capture.patch b/android/framework/0013-droidloom-pointer-capture.patch
+new file mode 100644
+index 0000000..e793066
+--- /dev/null
++++ b/android/framework/0013-droidloom-pointer-capture.patch
+@@ -0,0 +1,36 @@
++From: Droidloom <droidloom@localhost>
++Subject: [PATCH] input: forward an app's pointer capture to the Droidloom compositor
++
++Droidloom's synthetic mouse is produced by the Wayland compositor and injected
++by InputFlinger, so InputReader never sees it and the platform's own capture
++state cannot move it into relative mode. A game that captures the pointer for
++camera control therefore keeps receiving absolute hover samples.
++
++Forward the request with the calling uid, which names the app, so the native
++input bridge can match it to the task it routes input to and tell the
++compositor to lock its cursor and send motion deltas. Only relative capture
++changes host pointer behaviour: absolute capture keeps delivering absolute
++positions, which is what that mode means for this mouse. Android's own
++mNative.requestPointerCapture still runs, so dispatch-side capture state and
++event delivery are unchanged. No request, task or package is special-cased.
++
++--- a/services/core/java/com/android/server/input/InputManagerService.java
+++++ b/services/core/java/com/android/server/input/InputManagerService.java
++@@ -1441,6 +1441,17 @@ public class InputManagerService extends IInputManager.Stub
++             throw new IllegalArgumentException("Invalid pointer capture mode " + mode);
++         }
++ 
+++        // Droidloom's synthetic mouse lives in the compositor, not in
+++        // InputReader, so a platform request cannot move it into capture mode.
+++        // The calling uid names the app; the native input bridge forwards the
+++        // task it routes that uid to. Only relative capture asks the host for
+++        // motion deltas in place of a visible cursor.
+++        android.util.Slog.d("DroidloomPointerCapture", "request uid="
+++                + android.os.Binder.getCallingUid() + " mode=" + mode);
+++        com.android.server.wm.DroidloomPointerCapture.requested(
+++                android.os.Binder.getCallingUid(),
+++                mode == View.POINTER_CAPTURE_MODE_RELATIVE);
+++
++         mNative.requestPointerCapture(inputChannelToken, mode);
++     }
++ 
 diff --git a/android/framework/droidloom-window-policy/java/com/android/server/policy/DroidloomHostChannels.java b/android/framework/droidloom-window-policy/java/com/android/server/policy/DroidloomHostChannels.java
 index 1c95aa8..b8c3cf9 100644
 --- a/android/framework/droidloom-window-policy/java/com/android/server/policy/DroidloomHostChannels.java
@@ -316,7 +358,7 @@ index 245b41a..9ca4ede 100644
          // A wheel or touchpad: Android's own mouse scroll, which views read
          // through onGenericMotionEvent. It is its own device, so it never
 diff --git a/android/framework/droidloom-window-policy/src/input.rs b/android/framework/droidloom-window-policy/src/input.rs
-index fdad5b6..3ebb5ea 100644
+index fdad5b6..8ee343f 100644
 --- a/android/framework/droidloom-window-policy/src/input.rs
 +++ b/android/framework/droidloom-window-policy/src/input.rs
 @@ -5,13 +5,27 @@ use droidloom_input_protocol::{Payload, Sample};
@@ -366,7 +408,7 @@ index fdad5b6..3ebb5ea 100644
  }
  
  #[derive(Clone, Copy, Debug)]
-@@ -81,11 +105,49 @@ struct Key {
+@@ -81,16 +105,59 @@ struct Key {
      code: i32,
  }
  
@@ -416,7 +458,17 @@ index fdad5b6..3ebb5ea 100644
      locks: BTreeMap<i32, i32>,
      // Android resolves injected touchscreen input to one device per display,
      // not one device per task. Keep the first task's ownership until release;
-@@ -152,6 +214,18 @@ impl Engine {
+     // contacts begun on another task must never become a new DOWN mid-contact.
+     suppressed: BTreeSet<(i32, u32)>,
++    // Android's injection verifier uses one device for every injected motion
++    // event on a display, whatever its kind or task. It rejects an event whose
++    // down time is older than the last down time it accepted, so one shared
++    // value per display must never go backwards.
++    last_down_time: BTreeMap<i32, u64>,
+ }
+ 
+ impl Engine {
+@@ -152,10 +219,59 @@ impl Engine {
                  horizontal,
              } => Self::scroll(sample, target, x, y, vertical, horizontal),
              Payload::Key { repeat, serial } => self.key(sample, repeat, serial)?,
@@ -433,9 +485,68 @@ index fdad5b6..3ebb5ea 100644
 +                None => return Ok(None),
 +            },
          };
++        let mut event = event;
++        self.keep_down_time(&mut event);
          Ok(Some(RoutedEvent { target, event }))
      }
-@@ -317,6 +391,196 @@ impl Engine {
+ 
++    /// Keep one non-decreasing down time for every verified injected motion
++    /// event on `event.display`. A scroll while a pointer touches reuses that
++    /// pointer's down time instead of raising it, so the later button release
++    /// still carries the press down time the verifier expects.
++    fn keep_down_time(&mut self, event: &mut Event) {
++        let display = event.display;
++        let last = self.last_down_time.get(&display).copied().unwrap_or(0);
++        let verified = match event.kind {
++            KIND_TOUCH => true,
++            KIND_MOUSE => !matches!(event.action, ACTION_HOVER_MOVE | ACTION_HOVER_ENTER | ACTION_HOVER_EXIT),
++            KIND_SCROLL => self.has_touching(display),
++            _ => false,
++        };
++        if !verified {
++            return;
++        }
++        if event.kind == KIND_SCROLL && last > 0 {
++            event.down_time = last;
++        } else if event.down_time < last {
++            event.down_time = last;
++        }
++        let entry = self.last_down_time.entry(display).or_default();
++        *entry = (*entry).max(event.down_time);
++    }
++
++    fn has_touching(&self, display: i32) -> bool {
++        self.gestures.iter().any(|(task, gesture)| {
++            !gesture.pointers.is_empty()
++                && self.targets.get(task).is_some_and(|target| target.display == display)
++        }) || self.mice.iter().any(|(task, mouse)| {
++            mouse.buttons != 0
++                && self.targets.get(task).is_some_and(|target| target.display == display)
++        })
++    }
++
+     fn suppress_touch(&mut self, sample: Sample) -> bool {
+         let identity = (sample.task, sample.code);
+         if self.suppressed.contains(&identity) {
+@@ -212,9 +328,15 @@ impl Engine {
+             {
+                 return Err("duplicate touch down");
+             }
++            let last = self
++                .last_down_time
++                .get(&target.display)
++                .copied()
++                .unwrap_or(0);
++            let start = sample.timestamp.max(last);
+             self.gestures.entry(sample.task).or_insert_with(|| Gesture {
+-                down_time: sample.timestamp,
+-                last_time: sample.timestamp,
++                down_time: start,
++                last_time: start,
+                 pointers: BTreeMap::new(),
+             });
+         }
+@@ -317,6 +439,201 @@ impl Engine {
          event
      }
  
@@ -457,6 +568,11 @@ index fdad5b6..3ebb5ea 100644
 +        flags: u8,
 +    ) -> Result<Option<Event>, &'static str> {
 +        let pressed = buttons & BUTTON_MASK;
++        let last = self
++            .last_down_time
++            .get(&target.display)
++            .copied()
++            .unwrap_or(0);
 +        let state = self.mice.entry(sample.task).or_default();
 +        state.x = x + target.left as f32;
 +        state.y = y + target.top as f32;
@@ -481,7 +597,7 @@ index fdad5b6..3ebb5ea 100644
 +            state.buttons = pressed;
 +            state.hovered = true;
 +            if previous == 0 {
-+                state.down_time = sample.timestamp;
++                state.down_time = sample.timestamp.max(last);
 +            }
 +            let count = i32::try_from(slots.len()).map_err(|_| "mouse button count")?;
 +            let index = i32::try_from(index).map_err(|_| "mouse button index")? << 8;
@@ -632,7 +748,21 @@ index fdad5b6..3ebb5ea 100644
      fn key(&mut self, sample: Sample, repeat: u16, serial: u64) -> Result<Event, &'static str> {
          let code = android_keycode(sample.code).ok_or("unsupported evdev key")?;
          let identity = (sample.task, sample.code);
-@@ -420,6 +684,37 @@ impl Engine {
+@@ -391,10 +708,9 @@ impl Engine {
+         };
+         let mut cancelled = Vec::new();
+         if let Some(mut gesture) = self.gestures.remove(&task) {
+-            cancelled.push(RoutedEvent {
+-                target,
+-                event: Self::motion(target, &mut gesture, 3, now),
+-            });
++            let mut event = Self::motion(target, &mut gesture, 3, now);
++            self.keep_down_time(&mut event);
++            cancelled.push(RoutedEvent { target, event });
+         }
+         let keys: Vec<_> = self
+             .keys
+@@ -420,6 +736,35 @@ impl Engine {
                  },
              });
          }
@@ -648,29 +778,27 @@ index fdad5b6..3ebb5ea 100644
 +            let hovered = mouse.hovered;
 +            mouse.buttons = 0;
 +            if !slots.is_empty() {
-+                cancelled.push(RoutedEvent {
-+                    target,
-+                    event: Self::mouse_event(target, &mouse, 3, &slots, None, false, now),
-+                });
++                let mut event = Self::mouse_event(target, &mouse, 3, &slots, None, false, now);
++                self.keep_down_time(&mut event);
++                cancelled.push(RoutedEvent { target, event });
 +            } else if hovered {
-+                cancelled.push(RoutedEvent {
++                let mut event = Self::mouse_event(
 +                    target,
-+                    event: Self::mouse_event(
-+                        target,
-+                        &mouse,
-+                        ACTION_HOVER_EXIT,
-+                        &[],
-+                        None,
-+                        false,
-+                        now,
-+                    ),
-+                });
++                    &mouse,
++                    ACTION_HOVER_EXIT,
++                    &[],
++                    None,
++                    false,
++                    now,
++                );
++                self.keep_down_time(&mut event);
++                cancelled.push(RoutedEvent { target, event });
 +            }
 +        }
          self.locks.remove(&task);
          cancelled
      }
-@@ -687,6 +982,269 @@ mod tests {
+@@ -687,6 +1032,269 @@ mod tests {
          );
      }
  
@@ -940,6 +1068,93 @@ index fdad5b6..3ebb5ea 100644
      #[test]
      fn separate_displays_can_hold_independent_gestures_and_reset_exact_sets() {
          let mut engine = Engine::default();
+@@ -717,4 +1325,86 @@ mod tests {
+             0
+         );
+     }
++
++    #[test]
++    fn a_scroll_while_right_is_held_keeps_release_and_focus_cancel_accepted() {
++        use droidloom_input_protocol::{BUTTON_LEFT, BUTTON_RIGHT};
++        let mut engine = Engine::default();
++        engine.publish(target(), 1);
++        let press = engine
++            .process(pointer(5.0, 5.0, 1 << BUTTON_RIGHT, BUTTON_RIGHT, 0))
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((press.action, press.down_time), (0, 100));
++        // A wheel event while the right button is held must not raise Android's
++        // verifier down time above the gesture's press time.
++        let scroll = engine
++            .process(Sample {
++                timestamp: 120,
++                payload: Payload::Scroll {
++                    x: 5.0,
++                    y: 5.0,
++                    vertical: -1.0,
++                    horizontal: 0.0,
++                },
++                ..touch(0, 0)
++            })
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!(scroll.down_time, press.down_time);
++        let release = engine
++            .process(Sample {
++                timestamp: 140,
++                ..pointer(5.0, 5.0, 0, BUTTON_RIGHT, 0)
++            })
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((release.action, release.down_time), (1, press.down_time));
++        // Lose focus while right is held: the cancel must not carry a stale
++        // down time, and the next press after recovery must still work.
++        let held = engine
++            .process(Sample {
++                timestamp: 200,
++                ..pointer(5.0, 5.0, 1 << BUTTON_RIGHT, BUTTON_RIGHT, 0)
++            })
++            .unwrap()
++            .unwrap()
++            .event;
++        let scroll = engine
++            .process(Sample {
++                timestamp: 220,
++                payload: Payload::Scroll {
++                    x: 5.0,
++                    y: 5.0,
++                    vertical: -1.0,
++                    horizontal: 0.0,
++                },
++                ..touch(0, 0)
++            })
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!(scroll.down_time, held.down_time);
++        let cancelled = engine.retire(42, 7, 300);
++        let mouse = cancelled
++            .iter()
++            .find(|event| event.event.kind == KIND_MOUSE)
++            .unwrap();
++        assert_eq!(mouse.event.action, 3);
++        assert!(mouse.event.down_time >= held.down_time);
++        // A fresh press after focus returns gets a down time Android accepts.
++        engine.publish(target(), 1);
++        let click = engine
++            .process(Sample {
++                timestamp: 400,
++                ..pointer(5.0, 5.0, 1 << BUTTON_LEFT, BUTTON_LEFT, 0)
++            })
++            .unwrap()
++            .unwrap()
++            .event;
++        assert_eq!((click.action, click.down_time), (0, 400));
++    }
+ }
 diff --git a/android/framework/droidloom-window-policy/src/input_ffi.rs b/android/framework/droidloom-window-policy/src/input_ffi.rs
 index da54c72..b71ee2c 100644
 --- a/android/framework/droidloom-window-policy/src/input_ffi.rs

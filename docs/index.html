@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>droidloom-input-kit — Minecraft Bedrock mouse and keyboard input for Droidloom on Linux</title>
+<meta name="description" content="Community patch that fixes mouse-look, pointer capture, clicks, the mouse wheel and keyboard input for Minecraft Bedrock on Linux through Droidloom (Arch Linux, Wayland, Android).">
+<style>
+  body { font-family: system-ui, sans-serif; line-height: 1.6; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; color: #1b1b1b; }
+  code, pre { background: #f2f2f2; padding: 0.1rem 0.3rem; border-radius: 3px; }
+  pre { padding: 0.8rem 1rem; overflow-x: auto; }
+  .warn { border-left: 4px solid #b00020; padding: 0.6rem 1rem; background: #fff5f5; }
+  a { color: #0b57d0; }
+</style>
+</head>
+<body>
+<h1>droidloom-input-kit</h1>
+<p>A small community patch that makes the mouse and keyboard work normally in
+Minecraft Bedrock on Linux through Droidloom.</p>
+<p>This is a beta project and is not fully tested. Use it at your own risk.</p>
+<div class="warn">
+<p><strong>Not official.</strong> This project is not official and is not affiliated with
+or endorsed by Droidloom or Mojang. "Droidloom" and "Minecraft" belong to their owners.
+Most of this project is written by AI. It is made only for Minecraft Bedrock through
+Droidloom.</p>
+</div>
+<h2>What it adds</h2>
+<ul>
+  <li>Mouse-look: the camera turns when you move the mouse, with no button held.</li>
+  <li>A hidden cursor while the game holds the pointer, restored when you leave.</li>
+  <li>Left, right and middle click, and the mouse wheel.</li>
+  <li>Keyboard input together with the mouse.</li>
+  <li>Pointer capture and input recovery after focus loss, for example Alt-Tab.</li>
+  <li>F11 fullscreen and less input stutter.</li>
+  <li>No stuck mouse button when a session ends.</li>
+</ul>
+<h2>Requirements</h2>
+<ul>
+  <li>Linux, Arch-based preferred (Arch, Manjaro, EndeavourOS).</li>
+  <li>A Droidloom source checkout at commit <code>708779d</code>.</li>
+  <li>About 20 GB of free disk, <code>git</code>, <code>cargo</code>, <code>rustc</code>, <code>python3</code>, <code>sudo</code>.</li>
+</ul>
+<h2>Install</h2>
+<pre><code>git clone https://github.com/NoNameTeem/droidloom-input-kit.git
+cd droidloom-input-kit
+./install.sh</code></pre>
+<p>The installer checks the system, applies the patch to Droidloom, builds the packages and
+installs them. It also prints the command to roll back. Read the full instructions, known
+problems and performance notes in the
+<a href="https://github.com/NoNameTeem/droidloom-input-kit#readme">README</a>.</p>
+<h2>Links</h2>
+<ul>
+  <li><a href="https://github.com/NoNameTeem/droidloom-input-kit">Source code on GitHub</a></li>
+  <li><a href="https://github.com/NoNameTeem/droidloom-input-kit/blob/main/README.md">README and install guide</a></li>
+  <li><a href="https://github.com/NoNameTeem/droidloom-input-kit/issues">Issues</a></li>
+  <li><a href="https://github.com/denialwm/droidloom">Droidloom</a> (the project this kit patches)</li>
+</ul>
+<h2>Licence</h2>
+<p>MIT. See <a href="https://github.com/NoNameTeem/droidloom-input-kit/blob/main/LICENSE">LICENSE</a>.</p>
+</body>
+</html>

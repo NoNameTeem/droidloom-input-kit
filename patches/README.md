@@ -3,7 +3,7 @@
 `droidloom-input.patch` is one unified diff for the Droidloom source checkout.
 
 Base: Droidloom commit `708779dbbbc729502261c829978820ca839e6c52`
-(tested as packages `0.1.0-88`).
+(tested as packages `0.1.0-89`).
 
 What is inside, by area:
 
@@ -24,6 +24,11 @@ What is inside, by area:
   change and locks again on focus, `Esc` still frees the mouse, one log line marks the
   pause and the resume, and an injected cancel carries a current, monotonic time so
   Android never rejects it with `Down time went backwards` (no stuck button).
+- `0.1.0-89`: the guest keeps one non-decreasing injected down time per display.
+  A scroll while a pointer touches reuses the gesture down time, and release/cancel
+  events are clamped to the same value, so Android no longer rejects them with
+  `Down time went backwards` after scrolling while the right button is held. Includes
+  the regression test `a_scroll_while_right_is_held_keeps_release_and_focus_cancel_accepted`.
 - `0.1.0-88`: higher system priority for the game — cgroup v2 CPU, disk and memory
   shares for the Droidloom services, lower OOM score for the Android cell, and a higher
   thread priority for the active game inside Android.

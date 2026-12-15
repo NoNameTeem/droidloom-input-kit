@@ -1,9 +1,9 @@
 # droidloom-input-kit
 
-> **WARNING: BETA only (0.1.0-88). This is an early project and it is not fully tested.
+> **WARNING: BETA only (0.1.0-89). This is an early project and it is not fully tested.
 > Use at your own risk.**
 >
-> - **Current version: `0.1.0-88`.** It is a **BETA only**. It is **early** and **not fully
+> - **Current version: `0.1.0-89`.** It is a **BETA only**. It is **early** and **not fully
 >   tested**. It is **not tested** on other machines, distributions or Droidloom versions.
 > - It is **still BETA with known problems**. For example, some menus still do not work
 >   correctly: the **CubeCraft social menus need extra clicks**. Frame drops are **not fixed
@@ -39,15 +39,25 @@ This kit makes a mouse and a keyboard behave normally in Android apps on
 It adds **no game files**, no APKs and no proprietary content. It does not check what
 program you run: it only patches Droidloom's input path.
 
-## What changed in this release (0.1.0-88)
+Project page: <https://nonameteem.github.io/droidloom-input-kit/>
+
+## What changed in this release (0.1.0-89)
+
+- **Input no longer freezes after the wheel is scrolled while right click is held.**
+  Before this release, scrolling the mouse wheel while the right button was held could
+  stop all mouse and keyboard input, even after the game was closed and opened again.
+  Android rejected the button release or cancel with `Down time went backwards` and kept
+  the right button pressed. The guest now keeps one down time per display, uses the
+  current gesture down time for a scroll while a button is held, and never sends an
+  older down time. A regression test covers this path. The user tested `0.1.0-89` and
+  reported that the control-freeze bug is gone.
+
+This release also includes the priority work from `0.1.0-88`, the right-click fix from
+`0.1.0-87` and the earlier changes from `0.1.0-79`:
 
 - **Higher system priority for the game.** While a game runs, Droidloom and the game get
   a larger share of CPU, disk and memory, and the game's threads inside Android get a
   higher thread priority. This can help with frame drops, but does not fix all of them.
-
-This release also includes the right-click fix from `0.1.0-87` and the earlier changes
-from `0.1.0-79`:
-
 - **Right click fixed.** One right press gives one press. Holding right click sends
   nothing extra, so eating and holding right work. One right release gives one release.
   Left click and the menus are unchanged.
@@ -71,6 +81,11 @@ This is still **BETA**. These problems are known and are **not fixed yet**:
   clicks**. Other menus may also need an extra click or ignore one click.
 - **Frame drops are not fixed yet.** The game can still drop frames in some places,
   especially when a new area loads. This work is not finished.
+- **Input stopped after scrolling the wheel while the right button was held — fixed in
+  `0.1.0-89`.** Before `0.1.0-89`, scrolling the mouse wheel while right click was held
+  could stop all mouse and keyboard input, even across a game restart. Android rejected
+  the release or cancel with `Down time went backwards`. `0.1.0-89` keeps one down time
+  per display and never sends an older one.
 - **Mostly AI generated.** See [Mostly AI generated](#mostly-ai-generated).
 
 Please report a problem with the exact menu name, what you clicked, and what happened.
@@ -126,7 +141,7 @@ The kit is one unified diff: `patches/droidloom-input.patch`.
 - The build downloads Android source from public mirrors. A slow or flaky mirror makes the
   build slower; the installer retries on network errors.
 
-**Tested against:** Droidloom `0.1.0-88`, source commit
+**Tested against:** Droidloom `0.1.0-89`, source commit
 `708779dbbbc729502261c829978820ca839e6c52`. The installer refuses a different commit
 unless you pass `--allow-other-commit`.
 
@@ -244,7 +259,7 @@ This kit does not make the game fast. Read this before you expect high frames.
 
 **What was measured**
 
-- Tested version: Droidloom `0.1.0-88`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
+- Tested version: Droidloom `0.1.0-89`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
   RTX 3050, with Minecraft Bedrock through Droidloom.
 - In that one test session the counter showed 60 to 170 frames per second, depending on
   what was on the screen. This is one machine and one game. Do not expect the same number.
@@ -289,6 +304,11 @@ improve a bit. No number is promised, and no date is promised.
 
 These are problems this work hit; they may hit you too.
 
+- **All input stopped after the mouse wheel was scrolled while the right button was
+  held** — fixed in `0.1.0-89`. Android rejected the release or cancel with
+  `Down time went backwards` and kept the pointer pressed. Install `0.1.0-89` or newer.
+  If it happens again, look in the guest log for `Inconsistent event` and
+  `Down time went backwards`.
 - **Input stopped after another window took the focus, then worked again by itself** —
   this is the symptom that `0.1.0-74` fixes. The host keeps Android's pointer request
   across a focus change and locks it again when the window has focus. The journal

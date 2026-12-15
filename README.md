@@ -1,9 +1,9 @@
 # droidloom-input-kit
 
-> **WARNING: BETA only (0.1.0-87). This is an early project and it is not fully tested.
+> **WARNING: BETA only (0.1.0-88). This is an early project and it is not fully tested.
 > Use at your own risk.**
 >
-> - **Current version: `0.1.0-87`.** It is a **BETA only**. It is **early** and **not fully
+> - **Current version: `0.1.0-88`.** It is a **BETA only**. It is **early** and **not fully
 >   tested**. It is **not tested** on other machines, distributions or Droidloom versions.
 > - It is **still BETA with known problems**. For example, some menus still do not work
 >   correctly: the **CubeCraft social menus need extra clicks**. Frame drops are **not fixed
@@ -39,7 +39,14 @@ This kit makes a mouse and a keyboard behave normally in Android apps on
 It adds **no game files**, no APKs and no proprietary content. It does not check what
 program you run: it only patches Droidloom's input path.
 
-## What changed in this release (0.1.0-87)
+## What changed in this release (0.1.0-88)
+
+- **Higher system priority for the game.** While a game runs, Droidloom and the game get
+  a larger share of CPU, disk and memory, and the game's threads inside Android get a
+  higher thread priority. This can help with frame drops, but does not fix all of them.
+
+This release also includes the right-click fix from `0.1.0-87` and the earlier changes
+from `0.1.0-79`:
 
 - **Right click fixed.** One right press gives one press. Holding right click sends
   nothing extra, so eating and holding right work. One right release gives one release.
@@ -47,8 +54,6 @@ program you run: it only patches Droidloom's input path.
 - **Input debug log.** A debug log line now shows each press and release that the guest
   gets: `ev=button kind=press|release button=N guest_presses=P guest_releases=R`. Turn it
   on with `touch "$XDG_RUNTIME_DIR/droidloom-input-debug"`.
-
-This release also includes the earlier changes from `0.1.0-79`:
 
 - **`Esc` pause menu fixed.** The mouse moves over the menu items and clicks them with no
   button held. The host keeps the pointer free until the compositor really locks it.
@@ -121,7 +126,7 @@ The kit is one unified diff: `patches/droidloom-input.patch`.
 - The build downloads Android source from public mirrors. A slow or flaky mirror makes the
   build slower; the installer retries on network errors.
 
-**Tested against:** Droidloom `0.1.0-87`, source commit
+**Tested against:** Droidloom `0.1.0-88`, source commit
 `708779dbbbc729502261c829978820ca839e6c52`. The installer refuses a different commit
 unless you pass `--allow-other-commit`.
 
@@ -239,7 +244,7 @@ This kit does not make the game fast. Read this before you expect high frames.
 
 **What was measured**
 
-- Tested version: Droidloom `0.1.0-87`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
+- Tested version: Droidloom `0.1.0-88`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
   RTX 3050, with Minecraft Bedrock through Droidloom.
 - In that one test session the counter showed 60 to 170 frames per second, depending on
   what was on the screen. This is one machine and one game. Do not expect the same number.

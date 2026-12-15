@@ -3,7 +3,7 @@
 `droidloom-input.patch` is one unified diff for the Droidloom source checkout.
 
 Base: Droidloom commit `708779dbbbc729502261c829978820ca839e6c52`
-(tested as packages `0.1.0-87`).
+(tested as packages `0.1.0-88`).
 
 What is inside, by area:
 
@@ -24,6 +24,9 @@ What is inside, by area:
   change and locks again on focus, `Esc` still frees the mouse, one log line marks the
   pause and the resume, and an injected cancel carries a current, monotonic time so
   Android never rejects it with `Down time went backwards` (no stuck button).
+- `0.1.0-88`: higher system priority for the game — cgroup v2 CPU, disk and memory
+  shares for the Droidloom services, lower OOM score for the Android cell, and a higher
+  thread priority for the active game inside Android.
 - `0.1.0-87`: the captured-position resync and the stale hover run for the left button
   only. A right press is sent once, a right release once, and nothing is injected while
   the right button is held. A debug log line `ev=button kind=press|release …` shows the

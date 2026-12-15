@@ -3,7 +3,7 @@
 `droidloom-input.patch` is one unified diff for the Droidloom source checkout.
 
 Base: Droidloom commit `708779dbbbc729502261c829978820ca839e6c52`
-(tested as packages `0.1.0-79`).
+(tested as packages `0.1.0-87`).
 
 What is inside, by area:
 
@@ -24,6 +24,10 @@ What is inside, by area:
   change and locks again on focus, `Esc` still frees the mouse, one log line marks the
   pause and the resume, and an injected cancel carries a current, monotonic time so
   Android never rejects it with `Down time went backwards` (no stuck button).
+- `0.1.0-87`: the captured-position resync and the stale hover run for the left button
+  only. A right press is sent once, a right release once, and nothing is injected while
+  the right button is held. A debug log line `ev=button kind=press|release …` shows the
+  press and release counts the guest gets.
 - `0.1.0-79`: a capture starts only when the compositor confirms the lock, so between
   `Esc` and a new request the guest takes absolute motion and clicks — the pause menu
   works with no button held. The frame counter counts the frames the compositor reports

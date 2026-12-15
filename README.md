@@ -1,9 +1,13 @@
 # droidloom-input-kit
 
-> **WARNING: early alpha experiment. Use at your own risk.**
+> **WARNING: BETA only (0.1.0-87). This is an early project and it is not fully tested.
+> Use at your own risk.**
 >
-> - This is an **early alpha / beta** project. It is **not tested** on other machines,
->   distributions or Droidloom versions.
+> - **Current version: `0.1.0-87`.** It is a **BETA only**. It is **early** and **not fully
+>   tested**. It is **not tested** on other machines, distributions or Droidloom versions.
+> - It is **still BETA with known problems**. For example, some menus still do not work
+>   correctly: the **CubeCraft social menus need extra clicks**. Frame drops are **not fixed
+>   yet** (see [Known problems](#known-problems)).
 > - It is **not official**, and it is **not affiliated with or endorsed by Droidloom or
 >   Mojang**. "Droidloom" and "Minecraft" belong to their owners.
 > - This is a **community experiment**. It changes **Droidloom system components**: the
@@ -35,7 +39,16 @@ This kit makes a mouse and a keyboard behave normally in Android apps on
 It adds **no game files**, no APKs and no proprietary content. It does not check what
 program you run: it only patches Droidloom's input path.
 
-## What changed in this release (0.1.0-79)
+## What changed in this release (0.1.0-87)
+
+- **Right click fixed.** One right press gives one press. Holding right click sends
+  nothing extra, so eating and holding right work. One right release gives one release.
+  Left click and the menus are unchanged.
+- **Input debug log.** A debug log line now shows each press and release that the guest
+  gets: `ev=button kind=press|release button=N guest_presses=P guest_releases=R`. Turn it
+  on with `touch "$XDG_RUNTIME_DIR/droidloom-input-debug"`.
+
+This release also includes the earlier changes from `0.1.0-79`:
 
 - **`Esc` pause menu fixed.** The mouse moves over the menu items and clicks them with no
   button held. The host keeps the pointer free until the compositor really locks it.
@@ -44,6 +57,18 @@ program you run: it only patches Droidloom's input path.
   set `DROIDLOOM_FPS=0`, or create `$XDG_RUNTIME_DIR/droidloom-fps-off`, to hide it.
 - **The input path costs less.** No allocation per input event, one motion sample per
   frame, and the guest is woken at most once per frame.
+
+## Known problems
+
+This is still **BETA**. These problems are known and are **not fixed yet**:
+
+- **Some menus still do not work correctly.** The **CubeCraft social menus need extra
+  clicks**. Other menus may also need an extra click or ignore one click.
+- **Frame drops are not fixed yet.** The game can still drop frames in some places,
+  especially when a new area loads. This work is not finished.
+- **Mostly AI generated.** See [Mostly AI generated](#mostly-ai-generated).
+
+Please report a problem with the exact menu name, what you clicked, and what happened.
 
 ## Scope: Minecraft, through Droidloom, only
 
@@ -96,7 +121,7 @@ The kit is one unified diff: `patches/droidloom-input.patch`.
 - The build downloads Android source from public mirrors. A slow or flaky mirror makes the
   build slower; the installer retries on network errors.
 
-**Tested against:** Droidloom `0.1.0-79`, source commit
+**Tested against:** Droidloom `0.1.0-87`, source commit
 `708779dbbbc729502261c829978820ca839e6c52`. The installer refuses a different commit
 unless you pass `--allow-other-commit`.
 
@@ -214,7 +239,7 @@ This kit does not make the game fast. Read this before you expect high frames.
 
 **What was measured**
 
-- Tested version: Droidloom `0.1.0-79`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
+- Tested version: Droidloom `0.1.0-87`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
   RTX 3050, with Minecraft Bedrock through Droidloom.
 - In that one test session the counter showed 60 to 170 frames per second, depending on
   what was on the screen. This is one machine and one game. Do not expect the same number.
@@ -267,6 +292,9 @@ These are problems this work hit; they may hit you too.
 - **Slow mouse movement does not turn the view** — fixed in `0.1.0-75`. The host used to
   send samples smaller than one pixel, and the game dropped them. It now keeps the
   sub-pixel rest and sends whole pixels, so slow movement still turns the view.
+- **One right click places several blocks, or holding right click repeats forever, or
+  eating does not hold** — fixed in `0.1.0-87`. The host now sends the right button
+  exactly once on press and once on release, and injects nothing extra while it is held.
 - **The pause menu ignores the mouse, or needs a button held** — fixed in `0.1.0-79`.
   After `Esc` the pointer is always free, the guest always gets the absolute position,
   and the pointer is locked again only for a real request from the game that the

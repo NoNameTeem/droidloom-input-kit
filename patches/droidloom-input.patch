@@ -2825,8 +2825,69 @@ index 349d120..7d83ec8 100644
      #[test]
      fn scroll_is_scaled_to_buffer_pixels_and_keeps_its_notches() {
          let (mut input, receiver) = connected();
+diff --git a/graphics/droidloom-wayland/src/keyboard_layout.rs b/graphics/droidloom-wayland/src/keyboard_layout.rs
+index 2ff2283..16efba3 100644
+--- a/graphics/droidloom-wayland/src/keyboard_layout.rs
++++ b/graphics/droidloom-wayland/src/keyboard_layout.rs
+@@ -45,6 +45,11 @@ pub(super) fn groups(keymap: &str) -> Vec<Hint> {
+     groups
+ }
+ 
++/// The hint of the active group, as the host switches layouts.
++pub(super) fn active(groups: &[Hint], group: u32) -> Option<Hint> {
++    groups.get(group as usize).copied()
++}
++
+ fn symbols_name(keymap: &str) -> Option<&str> {
+     let line = keymap
+         .lines()
+@@ -133,8 +138,14 @@ fn android(symbols: &str) -> Hint {
+         ("bg", _) => hint("bg-Cyrl", "undefined"),
+         ("mn", _) => hint("mn-Cyrl", "undefined"),
+         ("gr", _) => hint("el-Grek", "undefined"),
+-        ("il", _) => hint("he-Hebr", "undefined"),
+-        ("ara", _) => hint("ar-Arab", "undefined"),
++        ("il", _) => hint("iw-Hebr", "undefined"),
++        // Every Arabic country layout shares Android's one Arabic layout.
++        ("ara" | "iq" | "eg" | "sy" | "jo" | "lb" | "sa" | "ae" | "bh" | "qa" | "kw"
++        | "om" | "ye" | "sd" | "tn" | "ly" | "ps", _) => {
++            hint("ar-Arab", "undefined")
++        }
++        ("ma", "" | "arabic") => hint("ar-Arab", "undefined"),
++        ("dz", "ar") => hint("ar-Arab", "undefined"),
+         ("ir", _) => hint("fa-Arab", "undefined"),
+         ("ge", _) => hint("ka-Geor", "undefined"),
+         ("th", _) => hint("th-Thai", "extended"),
+@@ -200,4 +211,27 @@ mod tests {
+         assert_eq!(groups(&keymap("pc_kr_inet(evdev)")), [US]);
+         assert!(groups("xkb_keymap {\n};\n").is_empty());
+     }
++
++    #[test]
++    fn common_arabic_country_layouts_switch_the_guest_layout() {
++        let arabic = hint("ar-Arab", "undefined");
++        // KDE names the us+iq keymap this way; Arabic (Iraq) is group 2.
++        for name in ["pc_us_iq_2_inet(evdev)", "pc+us+iq:2+inet(evdev)"] {
++            let layout = groups(&keymap(name));
++            assert_eq!(layout, [US, arabic]);
++            assert_eq!(active(&layout, 0), Some(US));
++            assert_eq!(active(&layout, 1), Some(arabic));
++        }
++        for layout_name in ["ara", "eg", "sy", "jo", "lb", "sa", "ma", "dz(ar)", "tn"] {
++            assert_eq!(
++                groups(&keymap(&format!("pc_{layout_name}_inet(evdev)"))),
++                [arabic],
++                "{layout_name}"
++            );
++        }
++        assert_eq!(
++            groups(&keymap("pc_il_inet(evdev)")),
++            [hint("iw-Hebr", "undefined")]
++        );
++    }
+ }
 diff --git a/graphics/droidloom-wayland/src/main.rs b/graphics/droidloom-wayland/src/main.rs
-index b1a7d35..c7c77f4 100644
+index b1a7d35..216922a 100644
 --- a/graphics/droidloom-wayland/src/main.rs
 +++ b/graphics/droidloom-wayland/src/main.rs
 @@ -3,6 +3,7 @@
@@ -4321,7 +4382,28 @@ index b1a7d35..c7c77f4 100644
          if let Some(object) = self.focused
              && let Err(error) = self
                  .input_time(input_time::Device::Keyboard, event.time)
-@@ -3833,7 +4974,11 @@ impl PointerHandler for App {
+@@ -3789,7 +4930,7 @@ impl KeyboardHandler for App {
+     ) {
+         // The active group: switching layouts on the host switches Android's.
+         self.keyboard_group = layout;
+-        let hint = self.keyboard_groups.get(layout as usize).copied();
++        let hint = keyboard_layout::active(&self.keyboard_groups, layout);
+         self.text_input.set_keyboard_layout(hint);
+     }
+ 
+@@ -3801,10 +4942,7 @@ impl KeyboardHandler for App {
+         keymap: smithay_client_toolkit::seat::keyboard::Keymap<'_>,
+     ) {
+         self.keyboard_groups = keyboard_layout::groups(&keymap.as_string());
+-        let hint = self
+-            .keyboard_groups
+-            .get(self.keyboard_group as usize)
+-            .copied();
++        let hint = keyboard_layout::active(&self.keyboard_groups, self.keyboard_group);
+         self.text_input.set_keyboard_layout(hint);
+     }
+ 
+@@ -3833,7 +4971,11 @@ impl PointerHandler for App {
          let mut scrolled = None;
          let (mut vertical, mut horizontal) = (scroll::Axis::default(), scroll::Axis::default());
          let mut scroll_time = 0;
@@ -4333,7 +4415,7 @@ index b1a7d35..c7c77f4 100644
              if let PointerEventKind::Press { serial, .. } = event.kind
                  && let Some(data) =
                      _pointer.data::<smithay_client_toolkit::seat::pointer::PointerData>()
-@@ -3845,76 +4990,163 @@ impl PointerHandler for App {
+@@ -3845,76 +4987,163 @@ impl PointerHandler for App {
              {
                  self.clipboard.serial(serial);
              }
@@ -4552,7 +4634,7 @@ index b1a7d35..c7c77f4 100644
                      }
                  }
                  PointerEventKind::Axis {
-@@ -3930,9 +5162,11 @@ impl PointerHandler for App {
+@@ -3930,9 +5159,11 @@ impl PointerHandler for App {
                      scroll_time = scroll_time.max(time);
                      scrolled = Some((object, event.position));
                  }
@@ -4565,7 +4647,7 @@ index b1a7d35..c7c77f4 100644
          if let Some((object, position)) = scrolled {
              self.scroll(object, position, vertical, horizontal, scroll_time);
          }
-@@ -4112,6 +5346,15 @@ wayland_client::delegate_noop!(App: ignore XdgToplevelIconV1);
+@@ -4112,6 +5343,15 @@ wayland_client::delegate_noop!(App: ignore XdgToplevelIconV1);
  fn main() {
      eprintln!("DROIDLOOM_DIRECT_INPUT_ABI=1;");
      eprintln!("DROIDLOOM_HOST_CHANNELS_ABI=1;");
@@ -4581,7 +4663,7 @@ index b1a7d35..c7c77f4 100644
      // SAFETY: the process is still single-threaded. Mesa consumes this optional
      // worker policy after its own full-affinity reset, before executing jobs.
      if let Some(groups) =
-@@ -4127,6 +5370,72 @@ fn main() {
+@@ -4127,6 +5367,72 @@ fn main() {
      }
  }
  
@@ -4654,7 +4736,7 @@ index b1a7d35..c7c77f4 100644
  fn run() -> Result<(), PresenterError> {
      let runtime_root = PathBuf::from(
          env::var("XDG_RUNTIME_DIR")
-@@ -4277,7 +5586,19 @@ fn run() -> Result<(), PresenterError> {
+@@ -4277,7 +5583,19 @@ fn run() -> Result<(), PresenterError> {
          pointer: None,
          touch: None,
          focused: None,
@@ -4675,7 +4757,7 @@ index b1a7d35..c7c77f4 100644
          touch_contacts: BTreeMap::new(),
          motion_times: input_time::Stream::default(),
          key_times: input_time::Stream::default(),
-@@ -4285,6 +5606,13 @@ fn run() -> Result<(), PresenterError> {
+@@ -4285,6 +5603,13 @@ fn run() -> Result<(), PresenterError> {
          next_buffer_id: 0,
          next_input_serial: 0,
          direct_input: input::DirectInput::default(),
@@ -4689,7 +4771,7 @@ index b1a7d35..c7c77f4 100644
          socket_path,
          fatal: None,
      };
-@@ -4308,6 +5636,9 @@ fn run_presenter_loop(
+@@ -4308,6 +5633,9 @@ fn run_presenter_loop(
      let mut poll_owners = Vec::new();
      let mut layer_tasks = Vec::new();
      loop {
@@ -4699,7 +4781,7 @@ index b1a7d35..c7c77f4 100644
          event_queue.dispatch_pending(&mut app)?;
          app.task_work.notify_fallback(Instant::now());
          app.unmap_requested_tasks()?;
-@@ -4319,7 +5650,8 @@ fn run_presenter_loop(
+@@ -4319,7 +5647,8 @@ fn run_presenter_loop(
          app.drain_endpoint(&qh)?;
          app.refresh_frame_timelines(&qh)?;
          app.flush_timeline_frames(&qh)?;
@@ -4709,7 +4791,7 @@ index b1a7d35..c7c77f4 100644
          app.pump_content_threads();
          app.drain_layers(&qh, &mut layer_tasks)?;
          app.pump_text_input();
-@@ -4335,6 +5667,10 @@ fn run_presenter_loop(
+@@ -4335,6 +5664,10 @@ fn run_presenter_loop(
          }
          app.unmap_requested_tasks()?;
          app.release_ready_frames()?;
@@ -4720,7 +4802,7 @@ index b1a7d35..c7c77f4 100644
          poll_sources(
              conn,
              &mut event_queue,
-@@ -4629,6 +5965,66 @@ fn monotonic_timestamp_nanos() -> Result<u64, PresenterError> {
+@@ -4629,6 +5962,66 @@ fn monotonic_timestamp_nanos() -> Result<u64, PresenterError> {
          ))
  }
  
@@ -4787,7 +4869,7 @@ index b1a7d35..c7c77f4 100644
  fn presentation_timestamp_nanos(seconds: u64, nanos: u32) -> Result<u64, PresenterError> {
      if nanos >= 1_000_000_000 {
          return Err(PresenterError::Configuration(
-@@ -4890,7 +6286,7 @@ mod tests {
+@@ -4890,7 +6283,7 @@ mod tests {
      }
  
      #[test]
@@ -4796,7 +4878,7 @@ index b1a7d35..c7c77f4 100644
          let first = Contact {
              object: TaskObjectId(1),
              pointer_id: 0,
-@@ -4901,11 +6297,6 @@ mod tests {
+@@ -4901,11 +6294,6 @@ mod tests {
              pointer_id: 1,
              ..first
          };
@@ -4808,7 +4890,7 @@ index b1a7d35..c7c77f4 100644
          let mut touches = BTreeMap::from([(0, first), (1, second)]);
          let key = InputEvent::Key {
              action: KeyAction::Down,
-@@ -4915,20 +6306,17 @@ mod tests {
+@@ -4915,20 +6303,17 @@ mod tests {
          let mut deferred = VecDeque::from([
              (first.object, first.event(TouchAction::Down), 1),
              (second.object, second.event(TouchAction::Motion), 2),
@@ -4831,7 +4913,7 @@ index b1a7d35..c7c77f4 100644
      }
  
      #[test]
-@@ -5044,6 +6432,34 @@ mod tests {
+@@ -5044,6 +6429,34 @@ mod tests {
          }
      }
  
@@ -4866,7 +4948,7 @@ index b1a7d35..c7c77f4 100644
      #[test]
      fn fractional_scale_rounds_logical_dimensions_to_physical_pixels() {
          assert_eq!(scale_dimension(480, 132).unwrap(), 528);
-@@ -5088,4 +6504,53 @@ mod tests {
+@@ -5088,4 +6501,53 @@ mod tests {
          assert!(presentation_timestamp_nanos(0, 1_000_000_000).is_err());
          assert!(presentation_refresh_period(0, 0).is_err());
      }

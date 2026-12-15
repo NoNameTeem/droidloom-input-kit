@@ -1,9 +1,9 @@
 # droidloom-input-kit
 
-> **WARNING: BETA only (0.1.0-89). This is an early project and it is not fully tested.
+> **WARNING: BETA only (0.3.1). This is an early project and it is not fully tested.
 > Use at your own risk.**
 >
-> - **Current version: `0.1.0-89`.** It is a **BETA only**. It is **early** and **not fully
+> - **Current version: `0.3.1`.** It is a **BETA only**. It is **early** and **not fully
 >   tested**. It is **not tested** on other machines, distributions or Droidloom versions.
 > - It is **still BETA with known problems**. For example, some menus still do not work
 >   correctly: the **CubeCraft social menus need extra clicks**. Frame drops are **not fixed
@@ -41,32 +41,34 @@ program you run: it only patches Droidloom's input path.
 
 Project page: <https://nonameteem.github.io/droidloom-input-kit/>
 
-## What changed in this release (0.1.0-89)
+## What changed in this release (0.3.1)
 
+This release has the tested `0.1.0-90` code. It fixes the mouse and keyboard input for
+Minecraft Bedrock through Droidloom, and it fixes keyboard layout switching in Minecraft.
+
+- **Keyboard layout switching works in Minecraft.** Android now gets the active host
+  keyboard language. This includes common Arabic country layouts, such as Arabic (Iraq).
+  The language still changes when you switch it on the host.
+- **Mouse input works in Minecraft.** Mouse-look turns the camera with no button held, the
+  cursor hides while the game holds the pointer, and clicks and the wheel reach the game.
+  The pause menu works with no button held, `F11` toggles fullscreen, and the pointer locks
+  again after you come back to the window.
 - **Input no longer freezes after the wheel is scrolled while right click is held.**
-  Before this release, scrolling the mouse wheel while the right button was held could
-  stop all mouse and keyboard input, even after the game was closed and opened again.
-  Android rejected the button release or cancel with `Down time went backwards` and kept
-  the right button pressed. The guest now keeps one down time per display, uses the
-  current gesture down time for a scroll while a button is held, and never sends an
-  older down time. A regression test covers this path. The user tested `0.1.0-89` and
-  reported that the control-freeze bug is gone.
-
-This release also includes the priority work from `0.1.0-88`, the right-click fix from
-`0.1.0-87` and the earlier changes from `0.1.0-79`:
-
+  Android no longer rejects the button release or cancel with `Down time went backwards`
+  and keeps the right button pressed. A regression test covers this path.
+- **Right click works correctly.** One right press gives one press. Holding right click
+  sends nothing extra, so eating and holding right work. One right release gives one
+  release.
 - **Higher system priority for the game.** While a game runs, Droidloom and the game get
   a larger share of CPU, disk and memory, and the game's threads inside Android get a
   higher thread priority. This can help with frame drops, but does not fix all of them.
-- **Right click fixed.** One right press gives one press. Holding right click sends
-  nothing extra, so eating and holding right work. One right release gives one release.
-  Left click and the menus are unchanged.
-- **Input debug log.** A debug log line now shows each press and release that the guest
+
+This release also includes the earlier changes from `0.1.0-89`, `0.1.0-88`, `0.1.0-87`
+and `0.1.0-79`:
+
+- **Input debug log.** A debug log line shows each press and release that the guest
   gets: `ev=button kind=press|release button=N guest_presses=P guest_releases=R`. Turn it
   on with `touch "$XDG_RUNTIME_DIR/droidloom-input-debug"`.
-
-- **`Esc` pause menu fixed.** The mouse moves over the menu items and clicks them with no
-  button held. The host keeps the pointer free until the compositor really locks it.
 - **The FPS counter counts real frames.** It counts the frames the compositor reports as
   shown, so the green number at the top left matches the screen. It is on for Minecraft;
   set `DROIDLOOM_FPS=0`, or create `$XDG_RUNTIME_DIR/droidloom-fps-off`, to hide it.
@@ -81,10 +83,14 @@ This is still **BETA**. These problems are known and are **not fixed yet**:
   clicks**. Other menus may also need an extra click or ignore one click.
 - **Frame drops are not fixed yet.** The game can still drop frames in some places,
   especially when a new area loads. This work is not finished.
+- **The first key after a language switch can be wrong.** After you switch the keyboard
+  language, the first character typed in the Minecraft chat sometimes comes out as a
+  stray English letter or symbol before the Arabic. Delete it and keep typing. It is
+  still being fixed.
 - **Input stopped after scrolling the wheel while the right button was held — fixed in
-  `0.1.0-89`.** Before `0.1.0-89`, scrolling the mouse wheel while right click was held
+  `0.3.1`.** Before `0.3.1`, scrolling the mouse wheel while right click was held
   could stop all mouse and keyboard input, even across a game restart. Android rejected
-  the release or cancel with `Down time went backwards`. `0.1.0-89` keeps one down time
+  the release or cancel with `Down time went backwards`. `0.3.1` keeps one down time
   per display and never sends an older one.
 - **Mostly AI generated.** See [Mostly AI generated](#mostly-ai-generated).
 
@@ -141,7 +147,7 @@ The kit is one unified diff: `patches/droidloom-input.patch`.
 - The build downloads Android source from public mirrors. A slow or flaky mirror makes the
   build slower; the installer retries on network errors.
 
-**Tested against:** Droidloom `0.1.0-89`, source commit
+**Tested against:** Droidloom `0.3.1`, source commit
 `708779dbbbc729502261c829978820ca839e6c52`. The installer refuses a different commit
 unless you pass `--allow-other-commit`.
 
@@ -259,7 +265,7 @@ This kit does not make the game fast. Read this before you expect high frames.
 
 **What was measured**
 
-- Tested version: Droidloom `0.1.0-89`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
+- Tested version: Droidloom `0.3.1`, on CachyOS, KDE Plasma on Wayland, an NVIDIA
   RTX 3050, with Minecraft Bedrock through Droidloom.
 - In that one test session the counter showed 60 to 170 frames per second, depending on
   what was on the screen. This is one machine and one game. Do not expect the same number.
@@ -305,8 +311,8 @@ improve a bit. No number is promised, and no date is promised.
 These are problems this work hit; they may hit you too.
 
 - **All input stopped after the mouse wheel was scrolled while the right button was
-  held** — fixed in `0.1.0-89`. Android rejected the release or cancel with
-  `Down time went backwards` and kept the pointer pressed. Install `0.1.0-89` or newer.
+  held** — fixed in `0.3.1`. Android rejected the release or cancel with
+  `Down time went backwards` and kept the pointer pressed. Install `0.3.1` or newer.
   If it happens again, look in the guest log for `Inconsistent event` and
   `Down time went backwards`.
 - **Input stopped after another window took the focus, then worked again by itself** —

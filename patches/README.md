@@ -3,7 +3,7 @@
 `droidloom-input.patch` is one unified diff for the Droidloom source checkout.
 
 Base: Droidloom commit `708779dbbbc729502261c829978820ca839e6c52`
-(tested as packages `0.1.0-89`).
+(tested as packages `0.3.1`).
 
 What is inside, by area:
 
@@ -24,6 +24,10 @@ What is inside, by area:
   change and locks again on focus, `Esc` still frees the mouse, one log line marks the
   pause and the resume, and an injected cancel carries a current, monotonic time so
   Android never rejects it with `Down time went backwards` (no stuck button).
+- `0.3.1`: the active host keyboard layout is sent to Android as the layout changes.
+  Common Arabic country layouts, such as Arabic (Iraq), `ara`, `eg`, `sy`, `jo`, `lb`,
+  `sa`, `ma`, `dz(ar)` and `tn`, map to Android's Arabic layout. Includes the regression
+  test `common_arabic_country_layouts_switch_the_guest_layout`.
 - `0.1.0-89`: the guest keeps one non-decreasing injected down time per display.
   A scroll while a pointer touches reuses the gesture down time, and release/cancel
   events are clamped to the same value, so Android no longer rejects them with

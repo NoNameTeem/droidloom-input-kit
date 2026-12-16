@@ -47,7 +47,7 @@ This release has the tested `0.1.0-90` code. It fixes the mouse and keyboard inp
 Minecraft Bedrock through Droidloom, and it fixes keyboard layout switching in Minecraft.
 
 - **Keyboard layout switching works in Minecraft.** Android now gets the active host
-  keyboard language. This includes common Arabic country layouts, such as Arabic (Iraq).
+  keyboard language. This includes common Arabic country layouts, such as Arabic.
   The language still changes when you switch it on the host.
 - **Mouse input works in Minecraft.** Mouse-look turns the camera with no button held, the
   cursor hides while the game holds the pointer, and clicks and the wheel reach the game.

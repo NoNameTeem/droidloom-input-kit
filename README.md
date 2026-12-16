@@ -75,6 +75,38 @@ and `0.1.0-79`:
 - **The input path costs less.** No allocation per input event, one motion sample per
   frame, and the guest is woken at most once per frame.
 
+## Optional extra: toggle sprint
+
+This extra is **off by default**. It changes nothing until you turn it on.
+
+With it on, **Right Ctrl** toggles sprint in Minecraft:
+
+- Press **Right Ctrl** once: sprint turns on. The game shows a short `SPRINT ON` flash.
+- Press **Right Ctrl** again: sprint turns off. The game shows `SPRINT OFF`.
+- While sprint is on, moving with `W` sends Left Ctrl to the game, so you do not
+  need to hold Ctrl.
+- **Left Ctrl** is not changed. It still does what it did before.
+- When a menu, inventory or chat opens, the game stops the held Ctrl, so typing is
+  not changed. After you close it, sprint works again on your next `W` press.
+
+Turn it on in one of these ways, then restart Minecraft (or `droidloom.service`):
+
+```bash
+touch "${XDG_RUNTIME_DIR:-/tmp}/droidloom-toggle-sprint"
+```
+
+Or set the environment variable `DROIDLOOM_TOGGLE_SPRINT=1` for the Droidloom
+service. To turn the extra off again, remove the marker file:
+
+```bash
+rm -f "${XDG_RUNTIME_DIR:-/tmp}/droidloom-toggle-sprint"
+```
+
+To test it: turn the extra on, open Minecraft, hold `W` to walk, press Right Ctrl,
+then hold `W` again. You should sprint without holding Ctrl. Open chat or the
+inventory and type: no Ctrl should stay held. Press Right Ctrl again to stop
+sprinting.
+
 ## Known problems
 
 This is still **BETA**. These problems are known and are **not fixed yet**:
@@ -342,8 +374,9 @@ These are problems this work hit; they may hit you too.
   to the pinned commit first.
 - **Clicks and keys stop working after a build** — check the host log first:
   `journalctl --user -u droidloom.service -b`. A rejected key code resets the input state
-  inside the guest, and then everything stops. The kit does not send synthetic keys, so
-  this should not happen; if it does, restart the service and report it.
+  inside the guest, and then everything stops. By default the kit does not send synthetic
+  keys. Only the optional toggle sprint extra sends a held Left Ctrl while it is on. If
+  input stops, turn that extra off, restart the service and report it.
 - **The mouse works, but no cursor appears after leaving the game** — the cursor is
   restored by the host. Focus another window once; if the arrow is still missing, restart
   `droidloom.service`.

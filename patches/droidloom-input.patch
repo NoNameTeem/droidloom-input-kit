@@ -2887,7 +2887,7 @@ index 2ff2283..16efba3 100644
 +    }
  }
 diff --git a/graphics/droidloom-wayland/src/main.rs b/graphics/droidloom-wayland/src/main.rs
-index b1a7d35..216922a 100644
+index b1a7d35..defc763 100644
 --- a/graphics/droidloom-wayland/src/main.rs
 +++ b/graphics/droidloom-wayland/src/main.rs
 @@ -3,6 +3,7 @@
@@ -2952,12 +2952,14 @@ index b1a7d35..216922a 100644
      /// Present while Android lays the window out around the on-screen
      /// keyboard instead of the compositor moving it.
      keyboard_inset: Option<insets::DenialKeyboardInsetV1>,
-@@ -352,6 +365,54 @@ struct TaskWindow {
+@@ -352,6 +365,56 @@ struct TaskWindow {
      frame_rate: u32,
      unmap_requested: bool,
      closing: bool,
 +    /// The optional client features this window was opened with.
 +    sprint_toggle: bool,
++    /// Whether the optional Right Ctrl sprint toggle is on for this window.
++    sprint_on: bool,
 +    fps_counter: bool,
 +    /// Counted frames come from scene feedback: the lanes path submitted them.
 +    scene_frames: bool,
@@ -3007,7 +3009,7 @@ index b1a7d35..216922a 100644
  }
  
  impl TaskWindow {
-@@ -363,7 +424,7 @@ impl TaskWindow {
+@@ -363,7 +426,7 @@ impl TaskWindow {
      /// On a desktop it stays in its window, as in Android's desktop mode:
      /// the user makes it fullscreen.
      fn update_fullscreen(&mut self) {
@@ -3016,7 +3018,7 @@ index b1a7d35..216922a 100644
          if self.fullscreen != fullscreen
              && let Some(window) = self.window.as_ref().filter(|_| !self.closing)
          {
-@@ -376,6 +437,38 @@ impl TaskWindow {
+@@ -376,6 +439,38 @@ impl TaskWindow {
          }
      }
  
@@ -3055,7 +3057,7 @@ index b1a7d35..216922a 100644
      fn accepts_present(&self) -> bool {
          !self.headless() && self.window.is_some() && !self.unmap_requested && !self.closing
      }
-@@ -423,18 +516,30 @@ impl Contact {
+@@ -423,18 +518,27 @@ impl Contact {
      }
  }
  
@@ -3077,11 +3079,8 @@ index b1a7d35..216922a 100644
  
 +/// Linux's `KEY_F11`: the host toggles the window's fullscreen with it.
 +const KEY_F11: u32 = 87;
-+/// Linux's `KEY_DELETE`: the sprint toggle.
-+const KEY_DELETE: u32 = 111;
-+/// Linux's `KEY_W`, `KEY_LEFTCTRL` and `KEY_RIGHTCTRL`.
++/// Linux's `KEY_W` and `KEY_RIGHTCTRL`: the optional sprint toggle.
 +const KEY_W: u32 = 17;
-+const KEY_LEFT_CTRL: u32 = 29;
 +const KEY_RIGHT_CTRL: u32 = 97;
 +/// Linux's `KEY_LEFTCTRL` scan code. The input engine maps scan codes to
 +/// Android key codes itself; an Android code here is rejected and resets input.
@@ -3090,7 +3089,7 @@ index b1a7d35..216922a 100644
  struct App {
      activation: activation::Activation,
      layer_globals: layers::Globals,
-@@ -497,7 +602,35 @@ struct App {
+@@ -497,7 +601,34 @@ struct App {
      pointer: Option<wl_pointer::WlPointer>,
      touch: Option<wl_touch::WlTouch>,
      focused: Option<TaskObjectId>,
@@ -3111,10 +3110,9 @@ index b1a7d35..216922a 100644
 +    /// Turn timing and input counters, printed once a second while the input
 +    /// log is on. Idle otherwise, and never formatted when off.
 +    input_diag: diag::Counters,
-+    /// Sprint toggle: W held, the Ctrl the guest got from us, and the real one.
++    /// Sprint toggle: W held and the Ctrl the guest got from us.
 +    sprint_w: bool,
 +    sprint_ctrl: bool,
-+    sprint_ctrl_real: bool,
 +    /// The pointer's last surface-local position, kept while the pointer is
 +    /// locked so a released menu lands under the real cursor.
 +    last_pointer_surface: Option<(f64, f64)>,
@@ -3127,7 +3125,7 @@ index b1a7d35..216922a 100644
      touch_contacts: BTreeMap<i32, Contact>,
      // Touch and mouse share Android's injected pointer device; keys are separate.
      motion_times: input_time::Stream,
-@@ -506,6 +639,27 @@ struct App {
+@@ -506,6 +637,27 @@ struct App {
      next_buffer_id: u64,
      next_input_serial: u64,
      direct_input: input::DirectInput,
@@ -3155,7 +3153,7 @@ index b1a7d35..216922a 100644
      socket_path: PathBuf,
      fatal: Option<String>,
  }
-@@ -1236,6 +1390,13 @@ impl App {
+@@ -1236,6 +1388,13 @@ impl App {
                      keyboard_inset,
                  )
              };
@@ -3169,7 +3167,7 @@ index b1a7d35..216922a 100644
          self.tasks.insert(
              object,
              TaskWindow {
-@@ -1282,6 +1443,7 @@ impl App {
+@@ -1282,6 +1441,7 @@ impl App {
                  immersive: false,
                  phone: self.window_policy.is_mobile(),
                  fullscreen: false,
@@ -3177,11 +3175,12 @@ index b1a7d35..216922a 100644
                  keyboard_inset,
                  keyboard_logical: 0,
                  keyboard_sent: None,
-@@ -1289,6 +1451,24 @@ impl App {
+@@ -1289,6 +1449,25 @@ impl App {
                  frame_rate: 0,
                  unmap_requested: false,
                  closing: false,
 +                sprint_toggle,
++                sprint_on: false,
 +                fps_counter,
 +                scene_frames: false,
 +                frames: 0,
@@ -3202,7 +3201,7 @@ index b1a7d35..216922a 100644
              },
          );
          self.apply_frame_rates();
-@@ -1405,6 +1585,11 @@ impl App {
+@@ -1405,6 +1584,11 @@ impl App {
                  viewport.set_destination(destination_width, destination_height);
              }
          }
@@ -3214,7 +3213,7 @@ index b1a7d35..216922a 100644
          self.update_task_density(object)?;
          self.update_task_keyboard_inset(object)?;
          // Before the configure, so Android connects the display with them.
-@@ -1710,6 +1895,18 @@ impl App {
+@@ -1710,6 +1894,18 @@ impl App {
              return Ok(());
          }
  
@@ -3233,7 +3232,7 @@ index b1a7d35..216922a 100644
          if let Some(task) = self.tasks.get_mut(&object)
              && task
                  .targets
-@@ -2044,6 +2241,7 @@ impl App {
+@@ -2044,6 +2240,7 @@ impl App {
  
      fn remove_task(&mut self, object: TaskObjectId) {
          self.retire_feedback(object, frame_timeline::Terminal::Epoch);
@@ -3241,7 +3240,7 @@ index b1a7d35..216922a 100644
          self.retire_contacts(Some(object));
          self.task_work.remove(object);
          self.activation.remove(object);
-@@ -2311,7 +2509,7 @@ impl App {
+@@ -2311,7 +2508,7 @@ impl App {
                  {
                      eprintln!("Droidloom graphics: fallback targets allocated on demand");
                  }
@@ -3250,7 +3249,7 @@ index b1a7d35..216922a 100644
                  self.publish_display_power()?;
              }
              EndpointAction::TimelinesBound { .. }
-@@ -2465,16 +2663,12 @@ impl App {
+@@ -2465,16 +2662,12 @@ impl App {
              self.remove_task(object);
          }
          self.focused = None;
@@ -3269,7 +3268,7 @@ index b1a7d35..216922a 100644
      }
  
      fn retire_contacts(&mut self, object: Option<TaskObjectId>) {
-@@ -2493,13 +2687,11 @@ impl App {
+@@ -2493,13 +2686,11 @@ impl App {
                      }
                  }
              }
@@ -3287,7 +3286,7 @@ index b1a7d35..216922a 100644
                  && !self.clipboard_inputs.iter().any(|(owner, event, _)| {
                      *owner == object && matches!(event, InputEvent::Touch { .. })
                  })
-@@ -2525,7 +2717,6 @@ impl App {
+@@ -2525,7 +2716,6 @@ impl App {
              }
          } else if self.endpoint.is_some() {
              let mut contacts: Vec<_> = self.touch_contacts.values().copied().collect();
@@ -3295,7 +3294,7 @@ index b1a7d35..216922a 100644
              // Legacy policy groups by task. Every route needs retirement.
              contacts.sort_by_key(|contact| contact.object);
              contacts.dedup_by_key(|contact| contact.object);
-@@ -2585,6 +2776,13 @@ impl App {
+@@ -2585,6 +2775,13 @@ impl App {
          if vertical_fixed == 0 && horizontal_fixed == 0 {
              return;
          }
@@ -3309,7 +3308,7 @@ index b1a7d35..216922a 100644
          let (x_fixed, y_fixed) = self.fixed_position(object, position);
          let event = InputEvent::Scroll {
              x_fixed,
-@@ -2602,6 +2800,833 @@ impl App {
+@@ -2602,6 +2799,845 @@ impl App {
          }
      }
  
@@ -3463,12 +3462,12 @@ index b1a7d35..216922a 100644
 +            .get(&object)
 +            .is_some_and(|task| task.sprint_toggle);
 +        if !enabled {
-+            // The toggle is off for this window: no key is touched here, so
-+            // the guest sees exactly the stream it saw before the client.
++            // The optional toggle is off for this window: no key is touched
++            // here, so the guest sees exactly the stream it saw before.
 +            return false;
 +        }
 +        match raw_code {
-+            KEY_DELETE => {
++            KEY_RIGHT_CTRL => {
 +                if pressed {
 +                    self.toggle_sprint(object);
 +                }
@@ -3476,19 +3475,27 @@ index b1a7d35..216922a 100644
 +            }
 +            KEY_W => {
 +                self.sprint_w = pressed;
-+                if enabled {
-+                    self.hold_guest_ctrl(object, pressed, millis);
-+                }
++                let hold = pressed && self.sprint_can_hold(object);
++                self.hold_guest_ctrl(object, hold, millis);
 +                false
 +            }
-+            KEY_LEFT_CTRL | KEY_RIGHT_CTRL => {
-+                self.sprint_ctrl_real = pressed;
-+                // The guest already sees Ctrl while the toggle is on, so the
-+                // real key is swallowed instead of sent twice.
-+                enabled
-+            }
++            // Left Ctrl stays the user's own key, exactly as before.
 +            _ => false,
 +        }
++    }
++
++    /// True while the optional toggle is on and gameplay has the pointer.
++    /// Menus, inventory and chat free the pointer or open text input, so the
++    /// synthetic Ctrl is held only during play and never while typing.
++    fn sprint_can_hold(&self, object: TaskObjectId) -> bool {
++        self.tasks.get(&object).is_some_and(|task| {
++            task.sprint_toggle
++                && task.sprint_on
++                && self.focused == Some(object)
++                && self.mouse.captured() == Some(object)
++                && !self.text_input.active()
++                && task.keyboard_logical == 0
++        })
 +    }
 +
 +    fn hold_guest_ctrl(&mut self, object: TaskObjectId, down: bool, millis: u32) {
@@ -3504,41 +3511,42 @@ index b1a7d35..216922a 100644
 +        );
 +    }
 +
-+    fn toggle_sprint(&mut self, object: TaskObjectId) {
-+        let now = Instant::now();
-+        let Some(task) = self.tasks.get_mut(&object) else {
-+            return;
-+        };
-+        task.sprint_toggle = !task.sprint_toggle;
-+        let enabled = task.sprint_toggle;
-+        task.toast_label = Some((
-+            if enabled { "SPRINT ON" } else { "SPRINT OFF" }.to_owned(),
-+            now + Duration::from_millis(1400),
-+        ));
-+        task.toast_drawn = None;
-+        // The toggle owns Ctrl: give it up when it goes off, and take it when
-+        // it comes on with W already held. Nothing stays pressed.
-+        if !enabled {
-+            if self.sprint_ctrl {
-+                self.sprint_ctrl = false;
-+                self.send_key(object, KeyAction::Up, CTRL_LEFT_SCAN, 0);
-+            }
-+        } else if self.sprint_w && !self.sprint_ctrl {
-+            self.sprint_ctrl = true;
-+            self.send_key(object, KeyAction::Down, CTRL_LEFT_SCAN, 0);
-+        }
-+    }
-+
-+    /// Focus moved or the window went away: no Ctrl may stay held.
-+    fn release_sprint_keys(&mut self) {
++    /// Release the Ctrl the host holds for the game and forget a held W.
++    fn interrupt_sprint_hold(&mut self) {
++        self.sprint_w = false;
 +        if self.sprint_ctrl {
 +            self.sprint_ctrl = false;
 +            if let Some(object) = self.focused {
 +                self.send_key(object, KeyAction::Up, CTRL_LEFT_SCAN, 0);
 +            }
 +        }
-+        self.sprint_w = false;
-+        self.sprint_ctrl_real = false;
++    }
++
++    fn toggle_sprint(&mut self, object: TaskObjectId) {
++        let now = Instant::now();
++        let Some(task) = self.tasks.get_mut(&object) else {
++            return;
++        };
++        task.sprint_on = !task.sprint_on;
++        let enabled = task.sprint_on;
++        task.toast_label = Some((
++            if enabled { "SPRINT ON" } else { "SPRINT OFF" }.to_owned(),
++            now + Duration::from_millis(1400),
++        ));
++        task.toast_drawn = None;
++        // Give Ctrl up when the toggle goes off or gameplay is not active,
++        // and take it when it comes on with W already held in play.
++        let hold = enabled && self.sprint_w && self.sprint_can_hold(object);
++        self.hold_guest_ctrl(object, hold, 0);
++    }
++
++    /// Focus moved or the window went away: no Ctrl may stay held and the
++    /// optional sprint toggle turns off for the next window.
++    fn release_sprint_keys(&mut self) {
++        self.interrupt_sprint_hold();
++        for task in self.tasks.values_mut() {
++            task.sprint_on = false;
++        }
 +    }
 +
 +    /// Redraw the frame counter twice a second and hide the sprint flash when
@@ -3770,6 +3778,9 @@ index b1a7d35..216922a 100644
 +    /// click lands where the cursor is.
 +    fn end_capture(&mut self, object: Option<TaskObjectId>, reason: &str) {
 +        let object = self.mouse.captured().or(object).or(self.focused);
++        // A menu, inventory or chat frees the pointer: stop the held Ctrl so
++        // typing and menu keys are not changed. The toggle stays on for play.
++        self.interrupt_sprint_hold();
 +        self.relative.clear();
 +        self.pending_capture = None;
 +        self.mouse.release_capture();
@@ -4143,7 +4154,7 @@ index b1a7d35..216922a 100644
      /// Send one event stamped with its hardware time on the shared monotonic clock.
      fn send_input(
          &mut self,
-@@ -2681,7 +3706,8 @@ impl App {
+@@ -2681,7 +3717,8 @@ impl App {
          Ok(true)
      }
  
@@ -4153,7 +4164,7 @@ index b1a7d35..216922a 100644
          for change in self.controllers.take() {
              let result = match change {
                  controllers::Change::Added(id, fd) => self.direct_input.add_controller(id, fd),
-@@ -2703,13 +3729,28 @@ impl App {
+@@ -2703,13 +3740,28 @@ impl App {
          if let Err(error) = self.direct_input.flush() {
              eprintln!("Droidloom input: {error}");
          }
@@ -4182,7 +4193,17 @@ index b1a7d35..216922a 100644
          }
          if let Some(endpoint) = self
              .endpoint
-@@ -2831,6 +3872,17 @@ impl App {
+@@ -2731,6 +3783,9 @@ impl App {
+             .filter(|task| !task.closing && task.window.is_some())
+             .and_then(|task| task.android_task);
+         self.text_input.update(task);
++        if self.text_input.active() {
++            self.interrupt_sprint_hold();
++        }
+     }
+ 
+     fn pump_text_input(&mut self) {
+@@ -2831,6 +3886,17 @@ impl App {
          if self.focused == object {
              return Ok(());
          }
@@ -4200,7 +4221,7 @@ index b1a7d35..216922a 100644
          if let Some(previous) = self.focused
              && let Some(task) = self.tasks.get_mut(&previous)
          {
-@@ -2849,9 +3901,56 @@ impl App {
+@@ -2849,9 +3915,56 @@ impl App {
                  endpoint.send_visibility(object, task.visibility(), true)?;
              }
          }
@@ -4257,7 +4278,17 @@ index b1a7d35..216922a 100644
      fn fixed_position(&self, object: TaskObjectId, position: (f64, f64)) -> (i32, i32) {
          let Some(task) = self.tasks.get(&object) else {
              return (0, 0);
-@@ -3068,22 +4167,25 @@ impl WindowHandler for App {
+@@ -2964,6 +4077,9 @@ impl Dispatch<insets::DenialKeyboardInsetV1, TaskObjectId> for App {
+             return;
+         };
+         task.keyboard_logical = height;
++        if height > 0 {
++            state.interrupt_sprint_hold();
++        }
+         if let Err(error) = state.update_task_keyboard_inset(*object) {
+             state.fail(&error);
+         }
+@@ -3068,22 +4184,25 @@ impl WindowHandler for App {
          let package = task.package.clone();
          let previous = task.resize.logical_size(task.logical_size);
          let mut bounds = configure.suggested_bounds;
@@ -4297,7 +4328,7 @@ index b1a7d35..216922a 100644
                  self.window_policy.resolve_initial(
                      &package,
                      requested_width,
-@@ -3269,7 +4371,21 @@ impl PresentationTimeHandler for App {
+@@ -3269,7 +4388,21 @@ impl PresentationTimeHandler for App {
          }) {
              let task = self.tasks.get_mut(&object).unwrap();
              let observed = task.scene_feedback.swap_remove(index);
@@ -4319,7 +4350,7 @@ index b1a7d35..216922a 100644
                  for &(layer, frame, arrived_ns) in &observed.lane_frames {
                      if time.clk_id == libc::CLOCK_MONOTONIC as u32
                          && let Some(stream) = task.layers.as_ref()
-@@ -3422,6 +4538,10 @@ impl PresentationTimeHandler for App {
+@@ -3422,6 +4555,10 @@ impl PresentationTimeHandler for App {
                  ],
              );
              let task = self.tasks.get_mut(&object).expect("task was just checked");
@@ -4330,7 +4361,7 @@ index b1a7d35..216922a 100644
              if droidloom_syncobj::frame_trace::sampled(frame.0) {
                  droidloom_syncobj::frame_trace::event(
                      "presented",
-@@ -3572,6 +4692,7 @@ impl SeatHandler for App {
+@@ -3572,6 +4709,7 @@ impl SeatHandler for App {
                  .open_pointer(qh, &seat)
                  .map(|pointer| {
                      self.input_timestamps.pointer(&pointer, qh);
@@ -4338,7 +4369,7 @@ index b1a7d35..216922a 100644
                      self.pointer = Some(pointer);
                  })
                  .map_err(|error| error.to_string()),
-@@ -3620,9 +4741,12 @@ impl SeatHandler for App {
+@@ -3620,9 +4758,12 @@ impl SeatHandler for App {
                      })
                      .is_some_and(|data| data.seat() == &seat) =>
              {
@@ -4351,7 +4382,7 @@ index b1a7d35..216922a 100644
                  self.forget_title_bar_pointer();
              }
              Capability::Touch
-@@ -3702,6 +4826,15 @@ impl KeyboardHandler for App {
+@@ -3702,6 +4843,15 @@ impl KeyboardHandler for App {
          {
              self.activation.input(serial, data.seat(), surface);
          }
@@ -4367,7 +4398,23 @@ index b1a7d35..216922a 100644
          if let Some(object) = self.focused
              && let Err(error) = self
                  .input_time(input_time::Device::Keyboard, event.time)
-@@ -3758,6 +4891,14 @@ impl KeyboardHandler for App {
+@@ -3730,6 +4880,15 @@ impl KeyboardHandler for App {
+         event: KeyEvent,
+     ) {
+         self.clipboard.serial(serial);
++        if event.raw_code == KEY_RIGHT_CTRL
++            && self
++                .focused
++                .and_then(|object| self.tasks.get(&object))
++                .is_some_and(|task| task.sprint_toggle)
++        {
++            // Its press was the toggle, so its repeat must not reach Android.
++            return;
++        }
+         if let Some(object) = self.focused
+             && let Err(error) = self
+                 .input_time(input_time::Device::Keyboard, event.time)
+@@ -3758,6 +4917,14 @@ impl KeyboardHandler for App {
          event: KeyEvent,
      ) {
          self.clipboard.serial(serial);
@@ -4382,7 +4429,7 @@ index b1a7d35..216922a 100644
          if let Some(object) = self.focused
              && let Err(error) = self
                  .input_time(input_time::Device::Keyboard, event.time)
-@@ -3789,7 +4930,7 @@ impl KeyboardHandler for App {
+@@ -3789,7 +4956,7 @@ impl KeyboardHandler for App {
      ) {
          // The active group: switching layouts on the host switches Android's.
          self.keyboard_group = layout;
@@ -4391,7 +4438,7 @@ index b1a7d35..216922a 100644
          self.text_input.set_keyboard_layout(hint);
      }
  
-@@ -3801,10 +4942,7 @@ impl KeyboardHandler for App {
+@@ -3801,10 +4968,7 @@ impl KeyboardHandler for App {
          keymap: smithay_client_toolkit::seat::keyboard::Keymap<'_>,
      ) {
          self.keyboard_groups = keyboard_layout::groups(&keymap.as_string());
@@ -4403,7 +4450,7 @@ index b1a7d35..216922a 100644
          self.text_input.set_keyboard_layout(hint);
      }
  
-@@ -3833,7 +4971,11 @@ impl PointerHandler for App {
+@@ -3833,7 +4997,11 @@ impl PointerHandler for App {
          let mut scrolled = None;
          let (mut vertical, mut horizontal) = (scroll::Axis::default(), scroll::Axis::default());
          let mut scroll_time = 0;
@@ -4415,7 +4462,7 @@ index b1a7d35..216922a 100644
              if let PointerEventKind::Press { serial, .. } = event.kind
                  && let Some(data) =
                      _pointer.data::<smithay_client_toolkit::seat::pointer::PointerData>()
-@@ -3845,76 +4987,163 @@ impl PointerHandler for App {
+@@ -3845,76 +5013,163 @@ impl PointerHandler for App {
              {
                  self.clipboard.serial(serial);
              }
@@ -4479,7 +4526,7 @@ index b1a7d35..216922a 100644
 +                        // The guest's own cursor may sit somewhere else: the
 +                        // position is fixed first, then the press lands there.
 +                        consumed = self.press_menu_click(object, event.position, button, time);
-                     }
++                    }
 +                    if !consumed {
 +                        // A click lands where the motion of this turn left it.
 +                        self.flush_relative();
@@ -4487,7 +4534,7 @@ index b1a7d35..216922a 100644
 +                        if let Some(report) = self.mouse.button(object, position, button, true) {
 +                            self.send_mouse(report, time);
 +                        }
-+                    }
+                     }
 +                    input_debug!(
 +                        self,
 +                        "ev=click kind=press button={} guest_presses={} guest_releases={}",
@@ -4531,20 +4578,7 @@ index b1a7d35..216922a 100644
 +                            self.click_presses,
 +                            self.click_releases
 +                        );
-                     }
--                    let sent =
--                        self.input_time(input_time::Device::Pointer, time)
--                            .and_then(|time| {
--                                self.send_input(
--                                    contact.object,
--                                    contact.event(TouchAction::Motion),
--                                    time,
--                                )
--                            });
--                    match sent {
--                        Err(error) => self.fail(&error),
--                        Ok(true) => self.pointer_contact = Some(contact),
--                        Ok(false) => {}
++                    }
 +                    if !consumed {
 +                        input_debug!(
 +                            self,
@@ -4594,15 +4628,28 @@ index b1a7d35..216922a 100644
 +                        }
 +                        hovered = Some((report, time));
                      }
-                 }
--                PointerEventKind::Release { button, time, .. } if button == LEFT_BUTTON => {
--                    let Some(mut contact) = self.pointer_contact.take() else {
+-                    let sent =
+-                        self.input_time(input_time::Device::Pointer, time)
+-                            .and_then(|time| {
+-                                self.send_input(
+-                                    contact.object,
+-                                    contact.event(TouchAction::Motion),
+-                                    time,
+-                                )
+-                            });
+-                    match sent {
+-                        Err(error) => self.fail(&error),
+-                        Ok(true) => self.pointer_contact = Some(contact),
+-                        Ok(false) => {}
++                }
 +                PointerEventKind::Leave { .. } => {
 +                    input_debug!(self, "ev=pointer_leave");
 +                    if let Some(report) = self.mouse.motion(None, (0, 0)) {
 +                        hovered = Some((report, 0));
-+                    }
-+                }
+                     }
+                 }
+-                PointerEventKind::Release { button, time, .. } if button == LEFT_BUTTON => {
+-                    let Some(mut contact) = self.pointer_contact.take() else {
 +                // A hover starts on entry, not on the next move: the guest
 +                // needs the entering sample before a click can land on it.
 +                PointerEventKind::Enter { .. } => {
@@ -4634,7 +4681,7 @@ index b1a7d35..216922a 100644
                      }
                  }
                  PointerEventKind::Axis {
-@@ -3930,9 +5159,11 @@ impl PointerHandler for App {
+@@ -3930,9 +5185,11 @@ impl PointerHandler for App {
                      scroll_time = scroll_time.max(time);
                      scrolled = Some((object, event.position));
                  }
@@ -4647,7 +4694,7 @@ index b1a7d35..216922a 100644
          if let Some((object, position)) = scrolled {
              self.scroll(object, position, vertical, horizontal, scroll_time);
          }
-@@ -4112,6 +5343,15 @@ wayland_client::delegate_noop!(App: ignore XdgToplevelIconV1);
+@@ -4112,6 +5369,15 @@ wayland_client::delegate_noop!(App: ignore XdgToplevelIconV1);
  fn main() {
      eprintln!("DROIDLOOM_DIRECT_INPUT_ABI=1;");
      eprintln!("DROIDLOOM_HOST_CHANNELS_ABI=1;");
@@ -4663,26 +4710,37 @@ index b1a7d35..216922a 100644
      // SAFETY: the process is still single-threaded. Mesa consumes this optional
      // worker policy after its own full-affinity reset, before executing jobs.
      if let Some(groups) =
-@@ -4127,6 +5367,72 @@ fn main() {
+@@ -4127,6 +5393,83 @@ fn main() {
      }
  }
  
++fn runtime_marker(name: &str) -> bool {
++    env::var_os("XDG_RUNTIME_DIR")
++        .map(PathBuf::from)
++        .unwrap_or_else(env::temp_dir)
++        .join(name)
++        .exists()
++}
++
 +/// The optional client features for this package.
 +///
 +/// The frame counter is on for the game: a green `FPS` line at the top left.
 +/// `DROIDLOOM_FPS=0` (or a `droidloom-fps-off` file in the runtime directory)
-+/// turns it off when the user asks, and nothing else does. The sprint toggle
-+/// stays off: it is what stopped the game taking clicks and keys in 0.1.0-72.
++/// turns it off when the user asks, and nothing else does.
++///
++/// The sprint toggle is an optional extra for the game and is off by default.
++/// `DROIDLOOM_TOGGLE_SPRINT=1` or a `droidloom-toggle-sprint` file in the
++/// runtime directory turns it on. With it on, Right Ctrl toggles sprint; Left
++/// Ctrl is never changed.
 +fn client_features(package: &str) -> (bool, bool) {
 +    const GAME: &str = "com.mojang.minecraftpe";
-+    let sprint_toggle = false;
-+    let fps_wanted = package == GAME;
++    let game = package == GAME;
++    let sprint_wanted = env::var_os("DROIDLOOM_TOGGLE_SPRINT").is_some_and(|value| value == "1")
++        || runtime_marker("droidloom-toggle-sprint");
++    let sprint_toggle = game && sprint_wanted;
++    let fps_wanted = game;
 +    let fps_off = env::var_os("DROIDLOOM_FPS").is_some_and(|value| value == "0")
-+        || env::var_os("XDG_RUNTIME_DIR")
-+            .map(PathBuf::from)
-+            .unwrap_or_else(env::temp_dir)
-+            .join("droidloom-fps-off")
-+            .exists();
++        || runtime_marker("droidloom-fps-off");
 +    (sprint_toggle, fps_wanted && !fps_off)
 +}
 +
@@ -4736,7 +4794,7 @@ index b1a7d35..216922a 100644
  fn run() -> Result<(), PresenterError> {
      let runtime_root = PathBuf::from(
          env::var("XDG_RUNTIME_DIR")
-@@ -4277,7 +5583,19 @@ fn run() -> Result<(), PresenterError> {
+@@ -4277,7 +5620,18 @@ fn run() -> Result<(), PresenterError> {
          pointer: None,
          touch: None,
          focused: None,
@@ -4749,7 +4807,6 @@ index b1a7d35..216922a 100644
 +        input_diag: diag::Counters::default(),
 +        sprint_w: false,
 +        sprint_ctrl: false,
-+        sprint_ctrl_real: false,
 +        last_pointer_surface: None,
 +        qh: qh.clone(),
 +        pointer_enter_serial: None,
@@ -4757,7 +4814,7 @@ index b1a7d35..216922a 100644
          touch_contacts: BTreeMap::new(),
          motion_times: input_time::Stream::default(),
          key_times: input_time::Stream::default(),
-@@ -4285,6 +5603,13 @@ fn run() -> Result<(), PresenterError> {
+@@ -4285,6 +5639,13 @@ fn run() -> Result<(), PresenterError> {
          next_buffer_id: 0,
          next_input_serial: 0,
          direct_input: input::DirectInput::default(),
@@ -4771,7 +4828,7 @@ index b1a7d35..216922a 100644
          socket_path,
          fatal: None,
      };
-@@ -4308,6 +5633,9 @@ fn run_presenter_loop(
+@@ -4308,6 +5669,9 @@ fn run_presenter_loop(
      let mut poll_owners = Vec::new();
      let mut layer_tasks = Vec::new();
      loop {
@@ -4781,7 +4838,7 @@ index b1a7d35..216922a 100644
          event_queue.dispatch_pending(&mut app)?;
          app.task_work.notify_fallback(Instant::now());
          app.unmap_requested_tasks()?;
-@@ -4319,7 +5647,8 @@ fn run_presenter_loop(
+@@ -4319,7 +5683,8 @@ fn run_presenter_loop(
          app.drain_endpoint(&qh)?;
          app.refresh_frame_timelines(&qh)?;
          app.flush_timeline_frames(&qh)?;
@@ -4791,7 +4848,7 @@ index b1a7d35..216922a 100644
          app.pump_content_threads();
          app.drain_layers(&qh, &mut layer_tasks)?;
          app.pump_text_input();
-@@ -4335,6 +5664,10 @@ fn run_presenter_loop(
+@@ -4335,6 +5700,10 @@ fn run_presenter_loop(
          }
          app.unmap_requested_tasks()?;
          app.release_ready_frames()?;
@@ -4802,7 +4859,7 @@ index b1a7d35..216922a 100644
          poll_sources(
              conn,
              &mut event_queue,
-@@ -4629,6 +5962,66 @@ fn monotonic_timestamp_nanos() -> Result<u64, PresenterError> {
+@@ -4629,6 +5998,66 @@ fn monotonic_timestamp_nanos() -> Result<u64, PresenterError> {
          ))
  }
  
@@ -4869,7 +4926,7 @@ index b1a7d35..216922a 100644
  fn presentation_timestamp_nanos(seconds: u64, nanos: u32) -> Result<u64, PresenterError> {
      if nanos >= 1_000_000_000 {
          return Err(PresenterError::Configuration(
-@@ -4890,7 +6283,7 @@ mod tests {
+@@ -4890,7 +6319,7 @@ mod tests {
      }
  
      #[test]
@@ -4878,7 +4935,7 @@ index b1a7d35..216922a 100644
          let first = Contact {
              object: TaskObjectId(1),
              pointer_id: 0,
-@@ -4901,11 +6294,6 @@ mod tests {
+@@ -4901,11 +6330,6 @@ mod tests {
              pointer_id: 1,
              ..first
          };
@@ -4890,7 +4947,7 @@ index b1a7d35..216922a 100644
          let mut touches = BTreeMap::from([(0, first), (1, second)]);
          let key = InputEvent::Key {
              action: KeyAction::Down,
-@@ -4915,20 +6303,17 @@ mod tests {
+@@ -4915,20 +6339,17 @@ mod tests {
          let mut deferred = VecDeque::from([
              (first.object, first.event(TouchAction::Down), 1),
              (second.object, second.event(TouchAction::Motion), 2),
@@ -4913,7 +4970,7 @@ index b1a7d35..216922a 100644
      }
  
      #[test]
-@@ -5044,6 +6429,34 @@ mod tests {
+@@ -5044,6 +6465,34 @@ mod tests {
          }
      }
  
@@ -4948,7 +5005,7 @@ index b1a7d35..216922a 100644
      #[test]
      fn fractional_scale_rounds_logical_dimensions_to_physical_pixels() {
          assert_eq!(scale_dimension(480, 132).unwrap(), 528);
-@@ -5088,4 +6501,53 @@ mod tests {
+@@ -5088,4 +6537,53 @@ mod tests {
          assert!(presentation_timestamp_nanos(0, 1_000_000_000).is_err());
          assert!(presentation_refresh_period(0, 0).is_err());
      }

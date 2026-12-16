@@ -48,8 +48,12 @@ What is inside, by area:
 - `tools/droidloom-source/`, `tools/droidloom-update/` — resumable source staging and
   parallel fetch, so a slow mirror does not restart the build.
 
-The sprint toggle is in this patch but starts **off** for every app, so it never changes
-input. The frame counter is in this patch and starts **on** for Minecraft only; hide it with
+The optional sprint toggle is in this patch and starts **off**. Turn it on for Minecraft
+with `DROIDLOOM_TOGGLE_SPRINT=1` or the marker
+`$XDG_RUNTIME_DIR/droidloom-toggle-sprint`. When it is on, Right Ctrl toggles sprint on and
+off. The host holds Left Ctrl for the game only while `W` is pressed during play, and
+releases it when a menu, inventory or chat opens. Left Ctrl is not changed. The frame
+counter is in this patch and starts **on** for Minecraft only; hide it with
 `DROIDLOOM_FPS=0` or the marker `$XDG_RUNTIME_DIR/droidloom-fps-off`.
 
 Apply with:
